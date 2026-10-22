@@ -68,7 +68,7 @@ export class PassTracer {
 // Capture a subgraph of `aig` around `focus` node ids: their transitive
 // fanin down to `depth` levels (or stopping at `stopAt` ids), plus one level
 // of fanouts. If the whole AIG is small, capture all of it.
-export function captureWindow(aig, focus, { depth = 3, stopAt = null, fullLimit = 250, extra = [] } = {}) {
+export function captureWindow(aig, focus, { depth = 3, stopAt = null, fullLimit = 40, extra = [], maxNodes = 260 } = {}) {
     const ids = new Set();
     const live = (id) => !aig.dead[id];
     if (aig.nAnds <= fullLimit) {
@@ -80,17 +80,20 @@ export function captureWindow(aig, focus, { depth = 3, stopAt = null, fullLimit 
         return serializeWindow(aig, ids, true);
     }
     const frontier = [];
-    for (const f of focus) if (f >= 0 && live(f)) { ids.add(f); frontier.push([f, 0]); }
+    const queued = new Set();
+    for (const f of focus) if (f >= 0 && live(f)) { ids.add(f); queued.add(f); frontier.push([f, 0]); }
     for (const e of extra) if (e >= 0 && live(e)) ids.add(e);
     const stop = stopAt ? new Set(stopAt) : null;
-    while (frontier.length) {
+    // with a stop set (cut leaves) explore down to it, bounded by maxNodes;
+    // otherwise explore `depth` levels
+    while (frontier.length && ids.size < maxNodes) {
         const [n, d] = frontier.shift();
         if (!aig.isAnd(n)) continue;
         if (stop && stop.has(n) && !focus.includes(n)) continue;
         if (!stop && d >= depth) continue;
-        if (stop && d >= depth + 6) continue;
         for (const f of [aig.f0[n] >> 1, aig.f1[n] >> 1]) {
-            if (!ids.has(f)) { ids.add(f); frontier.push([f, d + 1]); }
+            ids.add(f);
+            if (!queued.has(f)) { queued.add(f); frontier.push([f, d + 1]); }
         }
     }
     // one level of fanouts of the focus nodes

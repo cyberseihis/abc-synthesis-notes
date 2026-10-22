@@ -1,0 +1,100 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <meta http-equiv="cache-control" content="no-cache">
+    <title>ABC synthesis explorer</title>
+    <link rel="stylesheet" href="explorer/css/explorer.css">
+</head>
+<body>
+    <header class="topbar">
+        <h1>ABC synthesis explorer</h1>
+        <nav class="site-nav">
+            <a href="index.html">Walkthroughs</a>
+            <a href="explorer.html" aria-current="page">Explorer</a>
+            <a href="https://github.com/cyberseihis/abc-synthesis-notes/blob/main/abc-synthesis-commands.md">Notes</a>
+        </nav>
+    </header>
+
+    <section id="toolbar" aria-label="Circuit and script">
+        <div class="tool-group">
+            <label for="circuit-select">Circuit</label>
+            <select id="circuit-select"></select>
+            <span id="gen-params" class="gen-params" hidden></span>
+            <label class="file-button" title="AIGER (.aig/.aag), BLIF or BENCH">
+                <input type="file" id="file-input" accept=".aig,.aag,.blif,.bench,.txt">
+                Open file…
+            </label>
+        </div>
+        <div class="tool-group grow">
+            <label for="script-input">Script</label>
+            <input id="script-input" type="text" spellcheck="false" autocomplete="off" value="b; rw; rf; b; rw; rwz; b; rfz; rwz; b">
+            <select id="preset-select" aria-label="Script presets"></select>
+            <button id="run-button" class="primary">Run</button>
+        </div>
+        <div id="status" role="status" aria-live="polite"></div>
+    </section>
+
+    <section id="levelbar" aria-label="Granularity">
+        <nav id="crumbs" aria-label="Location"></nav>
+        <div class="level-controls">
+            <div class="seg" role="group" aria-label="Granularity">
+                <button data-level="script" title="Whole script: one row per pass">Script</button>
+                <button data-level="pass" title="One pass: every node it visited">Pass</button>
+                <button data-level="visit" title="One node visit: the decision">Node</button>
+                <button data-level="cand" title="One candidate or step inside the decision">Candidate</button>
+            </div>
+            <button id="step-prev" title="Previous (←)">◀</button>
+            <span id="step-label" class="mono"></span>
+            <button id="step-next" title="Next (→)">▶</button>
+            <label class="check" title="When stepping node by node, skip nodes where nothing changed">
+                <input type="checkbox" id="commits-only" checked> changes only
+            </label>
+        </div>
+    </section>
+
+    <main id="explorer">
+        <aside id="passes-panel" aria-label="Passes">
+            <h2>Passes</h2>
+            <div id="chart"></div>
+            <ol id="pass-list"></ol>
+        </aside>
+
+        <section id="stage" aria-label="Graphs">
+            <div id="panes">
+                <figure class="pane" id="pane-a">
+                    <figcaption><span class="pane-title"></span><span class="pane-note"></span></figcaption>
+                    <div class="graph"></div>
+                </figure>
+                <figure class="pane" id="pane-b">
+                    <figcaption><span class="pane-title"></span><span class="pane-note"></span></figcaption>
+                    <div class="graph"></div>
+                </figure>
+            </div>
+            <div id="legend"></div>
+            <div id="timeline" hidden>
+                <div class="timeline-head">
+                    <span>Node visits in this pass</span>
+                    <span id="timeline-info" class="mono"></span>
+                </div>
+                <canvas id="timeline-canvas" height="34" aria-label="Visits of the pass, coloured by outcome"></canvas>
+            </div>
+        </section>
+
+        <aside id="inspector" aria-label="Inspector">
+            <div id="inspector-body"></div>
+        </aside>
+    </main>
+
+    <footer>
+        Runs entirely in your browser. The passes are a JavaScript re-implementation of ABC's
+        <code>strash</code>, <code>balance</code>, <code>rewrite</code>, <code>refactor</code>,
+        <code>resub</code> and <code>fraig</code>, checked against ABC to give identical results;
+        see <a href="https://github.com/cyberseihis/abc-synthesis-notes/blob/main/viz/explorer/README.md">how it works</a>.
+        Keys: ← → step, ↑ zoom out, ↓ / Enter zoom in.
+    </footer>
+
+    <script type="module" src="explorer/ui/app.js"></script>
+</body>
+</html>

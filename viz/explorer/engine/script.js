@@ -94,18 +94,20 @@ function runOne(cmd, input, tr) {
     if (cmd.pass === 'strash') {
         // ABC: a logic network is strashed node by node in DFS order and keeps
         // that creation order; an AIG read from AIGER is re-strashed in DFS order
-        if (input.net) return { aig: strashPass(input.net, opts, tr), origMap: null, inPlace: false, order: input.net.kind.startsWith('AIGER') ? 'dfs' : 'creation' };
+        if (input.net) {
+            const aiger = input.net.kind.startsWith('AIGER');
+            return { aig: strashPass(input.net, opts, tr), origMap: null, inPlace: false, order: aiger ? 'dfs' : 'creation', sortFanouts: aiger };
+        }
         // already an AIG: strash = rehash copy (no change)
         const aig = Aig.fromSnapshot(input.snap);
         return { aig, origMap: null, inPlace: true };
     }
     const aig = Aig.fromSnapshot(input.snap);
-    const nStart = aig.objCount();
     const fn = PASS_FNS[cmd.pass];
     const res = fn(aig, opts, tr);
     // rebuilding passes keep creation order; rw/rf/rs end with Abc_NtkReassignIds
-    if (res && res.aig) return { aig: res.aig, origMap: res.origMap, inPlace: false, nStart, order: 'creation' };
-    return { aig, origMap: null, inPlace: true, nStart, order: 'dfs' };
+    if (res && res.aig) return { aig: res.aig, origMap: res.origMap, inPlace: false, order: 'creation' };
+    return { aig, origMap: null, inPlace: true, order: 'dfs' };
 }
 
 export class Session {
@@ -124,15 +126,12 @@ export class Session {
         if (!cmds.length || cmds[0].pass !== 'strash') cmds = [{ pass: 'strash', args: [], text: 'strash', implicit: true }, ...cmds];
         for (let i = 0; i < cmds.length; i++) {
             const cmd = cmds[i];
-            if (cmd.pass === 'strash' && i > 0) {
-                // strash on an AIG is a no-op in this model; keep it cheap
-            }
             const tr = new PassTracer();
             const t0 = now();
             const input = this.inputOf(i);
             const out = runOne(cmd, input, tr);
             const ms = now() - t0;
-            const { snap, map } = out.aig.compact(out.order || 'dfs');
+            const { snap, map } = out.aig.compact(out.order || 'dfs', { sortFanouts: !!out.sortFanouts });
             const before = input.snap ? snapshotStats(input.snap) : null;
             const after = snapshotStats(snap);
             const rec = {

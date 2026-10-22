@@ -18,6 +18,7 @@ header {
 }
 header h1 { margin: 0; font-size: 1.2rem; font-weight: 500; }
 header nav label { margin-right: 0.5rem; }
+header .explorer-link { color: #fff; margin-left: auto; margin-right: 1.5rem; font-size: 0.9rem; }
 header select {
     padding: 0.3rem 0.6rem;
     background: white;

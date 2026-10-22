@@ -13,8 +13,9 @@ patches that enable the per-node trace are listed in `Appendix A`. All
 traces in this document were produced by running the commands shown
 verbatim against the indicated BLIF.
 
-> The next deliverable will turn these examples into visualizations; this
-> document is the algorithmic-state input for that.
+> These examples are animated step by step in `viz/index.html`. To run the
+> same passes on real circuits and inspect every decision they make, use the
+> explorer, `viz/explorer.html` (see `viz/explorer/README.md`).
 
 ---
 

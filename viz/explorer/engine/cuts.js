@@ -1,3 +1,5 @@
+import * as TT from './truth.js';
+
 // Cut computation, following ABC's src/opt/cut (k-feasible cuts for rewrite)
 // and src/base/abci/abcReconv.c (reconvergence-driven cuts for refactor and
 // resub), plus MFFC labelling (src/base/abc/abcRefs.c).
@@ -221,25 +223,19 @@ export function mffc(aig, root, boundary = null) {
 }
 
 // Truth table of `root` over `leaves` (Abc_NodeConeTruth): simulate the cone.
-import * as TT from './truth.js';
+// Returns null if the cone reaches an input that is not a leaf.
 export function coneTruth(aig, root, leaves) {
     const n = leaves.length;
     const sim = new Map();
     leaves.forEach((l, i) => sim.set(l, TT.elemVar(i, n)));
-    const cone = [];
-    const stack = [root];
     const seen = new Set(leaves);
-    const order = [];
-    // iterative post-order
-    const st = [[root, 0]];
+    const cone = [];
+    const st = [[root, 0]];       // iterative post-order: [node, children pushed?]
     while (st.length) {
         const top = st[st.length - 1];
         const [nd, phase] = top;
         if (seen.has(nd) && phase === 0) { st.pop(); continue; }
-        if (!aig.isAnd(nd)) {
-            // reached a CI that is not a leaf: cone is not bounded by the cut
-            return null;
-        }
+        if (!aig.isAnd(nd)) return null;
         if (phase === 0) {
             seen.add(nd);
             top[1] = 1;
@@ -247,13 +243,12 @@ export function coneTruth(aig, root, leaves) {
             st.push([aig.f0[nd] >> 1, 0]);
         } else {
             st.pop();
-            order.push(nd);
+            cone.push(nd);
         }
     }
-    for (const nd of order) {
+    for (const nd of cone) {
         const a = aig.f0[nd], b = aig.f1[nd];
         sim.set(nd, TT.mask(TT.and(sim.get(a >> 1), sim.get(b >> 1), a & 1, b & 1), n));
-        cone.push(nd);
     }
     return { truth: sim.get(root), cone };
 }

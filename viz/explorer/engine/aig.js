@@ -281,7 +281,7 @@ export class Aig {
     // 'creation' (keep the current id order, which is topological for AIGs
     // that were built append-only). Returns { snap, map } where map[oldId] =
     // new id (or -1 if dropped).
-    compact(order = 'dfs') {
+    compact(order = 'dfs', { sortFanouts = false } = {}) {
         const map = new Int32Array(this.type.length).fill(-1);
         map[0] = 0;
         let next = 1;
@@ -303,6 +303,25 @@ export class Aig {
             ands[2 * i + 1] = Math.max(na, nb);
         }
         const pos = Int32Array.from(this.pos, l => (map[l >> 1] << 1) | (l & 1));
+        // Fanout lists keep their order across passes in ABC (a patched node
+        // moves to the end of its fanins' lists), and resub's divisor
+        // collection depends on it, so the snapshot records it.
+        const nNew = next;
+        const foStart = new Int32Array(nNew + 1);
+        const oldOf = new Int32Array(nNew);
+        for (let id = 0; id < map.length; id++) if (map[id] >= 0) oldOf[map[id]] = id;
+        const foList = [];
+        for (let nid = 0; nid < nNew; nid++) {
+            foStart[nid] = foList.length;
+            const start = foList.length;
+            for (const fo of this.fanouts[oldOf[nid]]) if (!this.dead[fo] && map[fo] >= 0) foList.push(map[fo]);
+            // a freshly rebuilt network lists fanouts in creation order
+            if (sortFanouts) {
+                const part = foList.splice(start).sort((a, b) => a - b);
+                foList.push(...part);
+            }
+        }
+        foStart[nNew] = foList.length;
         const snap = {
             model: this.modelName,
             piNames: this.pis.map(id => this.name[id]),
@@ -310,6 +329,7 @@ export class Aig {
             nLatches: this.nLatches,
             latchInit: this.latchInit.slice(),
             ands, pos,
+            foStart, foList: Int32Array.from(foList),
         };
         return { snap, map };
     }
@@ -330,14 +350,15 @@ export class Aig {
         for (let i = 0; i < s.pos.length; i++) g.addPo(s.pos[i], s.poNames[i]);
         g.nLatches = s.nLatches || 0;
         g.latchInit = (s.latchInit || []).slice();
+        if (s.foStart) {
+            for (let id = 0; id < g.objCount(); id++) g.fanouts[id] = Array.from(s.foList.subarray(s.foStart[id], s.foStart[id + 1]));
+        }
         g.cleanup();
         return g;
     }
 }
 
-// Rebuild an arbitrary (possibly redundant, unhashed) AND list through the
-// structural hash: used for AIGER input. ands: array of [lhsVar, rhs0, rhs1]
-// in AIGER variable numbering; returns literal map.
+// Size and depth of a snapshot without building an Aig.
 export function snapshotStats(s) {
     let maxLev = 0;
     const nPi = s.piNames.length;
