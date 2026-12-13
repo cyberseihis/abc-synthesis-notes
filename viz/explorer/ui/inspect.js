@@ -99,7 +99,7 @@ export function passHTML(p) {
         h += `<h3>${p.commits.length} change${p.commits.length === 1 ? '' : 's'} committed <span class="hint">(click to inspect)</span></h3>`;
         h += '<table class="t"><thead><tr><th>#</th><th>node</th><th>gain</th><th>what</th><th>+/−</th></tr></thead><tbody>';
         shown.forEach((c, k) => {
-            h += `<tr class="click" data-visit="${c.visit}"><td>${k + 1}</td><td>n${c.node}</td><td>${c.gain}</td><td>${esc(c.kind || '')}</td><td>+${c.nCreated} −${c.nDeleted}</td></tr>`;
+            h += `<tr class="click" data-visit="${c.visit}"><td>${k + 1}</td><td>n${c.node}</td><td>${c.gain}</td><td>${esc(c.kind || '')}</td><td>+${c.nCreated ?? c.created.length} −${c.nDeleted ?? c.deleted.length}</td></tr>`;
         });
         h += '</tbody></table>';
         if (p.commits.length > shown.length) h += `<p class="hint">… and ${p.commits.length - shown.length} more (use the timeline or ▶).</p>`;

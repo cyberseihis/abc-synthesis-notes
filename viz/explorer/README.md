@@ -1,22 +1,39 @@
-# ABC synthesis explorer
+# ABC Lab
 
-`viz/explorer.html` is an interactive environment for watching ABC's AIG
-optimisation passes work on real circuits. It runs entirely in the browser:
-load an AIGER (`.aig` / `.aag`), BLIF or BENCH file (or pick a bundled example
-or a generated circuit), type an ABC-style script, and inspect the result at
-four levels of detail.
+`viz/explorer.html` is a hands-on lab for ABC's AIG optimisation passes. Load
+a circuit (a bundled example, an EPFL benchmark, a generated one, or your own
+AIGER `.aig`/`.aag`, BLIF or BENCH file), then fire passes at it and watch the
+circuit change, change by change. Everything runs in the browser.
 
-| level | what you see |
-| --- | --- |
-| **Script** | one row per pass, ANDs and levels after each, the final AIG |
-| **Pass** | every node the pass visited, coloured by outcome on a timeline; the whole AIG before and after (or an ANDs-per-level profile for large designs) with removed and new nodes marked; the list of committed changes |
-| **Node** | one visit: the decision, the AIG around the node before and after, and the candidates the pass weighed |
-| **Candidate** | one candidate or step inside that decision, e.g. a 4-input cut with its truth table, NPN class, MFFC and every library subgraph's cost; a refactor stage (cut growth, cone function, ISOP, factored form, cost); a resub try with the divisors' simulation vectors; a balance pairing; a fraig SAT call and its counterexample |
-
-Keys: `←` `→` step at the current level (at node level, "changes only" skips
-nodes where nothing happened), `↑` zoom out, `↓` / `Enter` zoom in. Clicking a
-node in a "before" graph jumps to that node's visit. The URL keeps the circuit,
-script and position, so a view can be shared by copying the address.
+* **The circuit** is drawn as a live schematic, inputs on the left, outputs
+  on the right, one column per logic level. When a pass commits a change you
+  see it happen: the node's cut leaves light up blue, the nodes about to be
+  freed red, then the replacement appears in green, freed nodes burst, the
+  gain floats up and the counters tick. Rebuilding passes (`balance`,
+  `fraig`) morph the whole circuit to its new shape.
+* **Keycaps** fire passes: `B` balance, `W` rewrite, `F` refactor, `R` resub
+  (`K` cycles its cut size), `G` fraig; hold Shift for the zero-cost variants
+  (`rwz`, `rfz`, `rsz`); `1` `2` `3` queue resyn, resyn2, resyn2rs. Keys
+  pressed during playback queue up.
+* **Click a node** to target it: `W`, `F` and `R` then act on that node
+  alone, and keep aiming at whatever replaced it. If the pass finds nothing,
+  `I` shows why. Hovering a node lights its fanin and fanout cones; `P` shows
+  the critical path.
+* **The sequencer** at the bottom holds the history: one block per pass, one
+  tick per change (taller = bigger gain). Space plays and pauses, `←` `→`
+  step one change, Shift+arrows a pass, `−` `=` set the speed (¼× to ∞),
+  dragging scrubs. Firing a pass from an earlier point branches the history
+  from there.
+* **The inspector** (`I`) explains the change under the playhead with the
+  pass's real decision data: every cut with its truth table, NPN class, MFFC
+  and the cost of each library subgraph; refactor's cut growth, ISOP and
+  factored form; resub's divisors and their simulation vectors; balance's
+  pairings; fraig's SAT calls. Clicking a candidate rewinds to just before
+  the change and paints its cut, MFFC or divisors onto the circuit.
+* **The console** accepts ABC scripts (`rs -K 10 -N 2; b`, or a preset name)
+  and logs every pass in ABC's style. Sound cues can be muted with `M`;
+  `?` lists every key. `#c=epfl/ctrl&s=resyn2` in the URL loads a circuit and
+  runs a script.
 
 Supported commands: `strash`, `balance`/`b` (`-l`), `rewrite`/`rw`/`rwz`
 (`-z -l`), `refactor`/`rf`/`rfz` (`-N -z -l`), `resub`/`rs`/`rsz`
@@ -46,6 +63,12 @@ node's fanout list (kept across passes), freeing a node's cuts when it is
 re-hashed, ABC's incremental (and deliberately partial) update of reverse
 levels, and the tie-breaking order of cuts, subgraphs and divisors.
 
+**Replay.** Every committed change carries the list of edits it made to the
+AIG (nodes created, deleted, re-wired, outputs redirected), so the viewer can
+step a pass forwards and backwards without asking the engine, and carries node
+identities across passes with each pass's id remap. A unit test replays every
+pass both ways and checks it lands exactly on the engine's result.
+
 **Tracing.** Each pass records, for every node it visits, the outcome and gain.
 Candidate-level detail would be too large to keep for every node of a real
 design, so it is produced on demand: the pass is re-run deterministically from
@@ -68,7 +91,7 @@ python3 tests/compare-abc.py design.aig "b; rw; rf; b; rwz; rfz; b; rs -K 8 -N 2
 node tests/ui-smoke.mjs                    # browser smoke test (needs Playwright)
 ```
 
-Checked against ABC built from `berkeley-abc/abc` at fba0adf (2026-10-21): after every pass
+Checked against ABC built from `berkeley-abc/abc` at fba0adf (2026-10-21), and the unit-test comparison again at ff1075f (2026-12-10): after every pass
 of `b; rw; rf; b; rw; rwz; b; rfz; rwz; b` (resyn2) and of
 `rs -K 8 -N 2; rsz -K 10; rs -K 6; b; rs -K 12 -N 2`, the AND count and depth
 are identical to ABC's on every circuit in `tests/`, on all bundled EPFL
@@ -82,9 +105,12 @@ the `dar`-family commands (`dc2`, `drw`, `&`-commands), and mapping.
 
 ## Files
 
-* `explorer.html` (in `viz/`) — the page
-* `ui/app.js` — controller and navigation; `ui/inspect.js` — what each pass
-  shows at each level; `ui/graph.js` — layered SVG drawing with pan/zoom;
-  `ui/worker.js` — runs the engine
+* `explorer.html` (in `viz/`) and `css/lab.css` — the page
+* `ui/app.js` — controller: history, playback, keys, inspector, console;
+  `ui/scene.js` — layout and animation state; `ui/render.js` — canvas
+  renderer and camera; `ui/timeline.js` — the sequencer;
+  `ui/graphstate.js` — replaying edits; `ui/audio.js` — synthesized sound;
+  `ui/inspect.js` — what each pass's decisions look like; `ui/graph.js` —
+  small SVG drawings in the inspector; `ui/worker.js` — runs the engine
 * `examples/` — copies of `../../examples/*.blif` (so GitHub Pages can serve
   them) and a few EPFL benchmarks (MIT licence, see `examples/epfl/README.md`)

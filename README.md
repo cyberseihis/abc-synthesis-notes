@@ -11,10 +11,11 @@ optimisation passes of [ABC](https://github.com/berkeley-abc/abc).
   from a patched ABC (`patches/abc-trace.diff`, `scripts/run-all-traces.sh`).
 * [`viz/index.html`](viz/index.html) — hand-made animated walkthroughs of the
   primitives (cuts, MFFC, NPN, ...) and of each operator on those examples.
-* [`viz/explorer.html`](viz/explorer.html) — **the explorer**: load your own
-  AIGER / BLIF / BENCH circuit, run a script such as `resyn2`, and inspect what
-  every pass did, from the whole script down to a single cut, factored form,
-  divisor or SAT call. The passes run in the browser and reproduce ABC's
+* [`viz/explorer.html`](viz/explorer.html) — **ABC Lab**: load your own
+  AIGER / BLIF / BENCH circuit (or a bundled one) and play with it: fire
+  passes from keycaps, target single nodes, and watch every change animate,
+  with a scrubbable history and an inspector that shows the exact decision
+  behind each change. The passes run in the browser and reproduce ABC's
   results node for node; see [`viz/explorer/README.md`](viz/explorer/README.md).
 
 Both pages are published with GitHub Pages from `viz/`. To run them locally:

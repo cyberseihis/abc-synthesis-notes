@@ -38,6 +38,11 @@ export class Aig {
         this.revLevel = null;
         this.modelName = 'top';
         this.onUnhash = null;
+        // When an array, every structural edit is appended to it, so a viewer
+        // can replay (and reverse) a commit: ['+', id, f0, f1] created,
+        // ['-', id, f0, f1] deleted, ['~', id, f0, f1, oldF0, oldF1] fanins
+        // patched, ['o', poIndex, lit, oldLit] output redirected.
+        this.log = null;
     }
 
     objCount() { return this.type.length; }
@@ -106,6 +111,7 @@ export class Aig {
         this.fanouts[b >> 1].push(id);
         this.level[id] = 1 + Math.max(this.level[a >> 1], this.level[b >> 1]);
         this.nAnds++;
+        if (this.log) this.log.push(['+', id, a, b]);
         return id;
     }
 
@@ -131,6 +137,7 @@ export class Aig {
             const n = stack.pop();
             if (this.dead[n] || this.type[n] !== T_AND || this.fanoutNum(n) > 0) continue;
             this._unhash(n);
+            if (this.log) this.log.push(['-', n, this.f0[n], this.f1[n]]);
             this.dead[n] = true;
             this.nAnds--;
             out.push(n);
@@ -163,6 +170,7 @@ export class Aig {
                 for (let i = 0; i < this.pos.length; i++) {
                     if ((this.pos[i] >> 1) === o) {
                         const v = nl ^ (this.pos[i] & 1);
+                        if (this.log) this.log.push(['o', i, v, this.pos[i]]);
                         this.pos[i] = v;
                         this.poRefs[o]--;
                         this.poRefs[v >> 1]++;
@@ -186,6 +194,7 @@ export class Aig {
                 this._unhash(fo);
                 for (const f of [this.f0[fo] >> 1, this.f1[fo] >> 1]) this._removeFanout(f, fo);
                 if (a > b) { const t = a; a = b; b = t; }
+                if (this.log) this.log.push(['~', fo, a, b, this.f0[fo], this.f1[fo]]);
                 this.f0[fo] = a; this.f1[fo] = b;
                 this.fanouts[a >> 1].push(fo);
                 this.fanouts[b >> 1].push(fo);

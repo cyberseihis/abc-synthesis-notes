@@ -95,14 +95,18 @@ export class LevelKeeper {
 // Dec_GraphUpdateNetwork: build `graph` (leaf funcs already set) and replace
 // `root` by it. Returns what changed, for the trace.
 export function commitGraph(aig, root, graph) {
+    aig.log = [];
     const { lit, created } = toNetwork(aig, graph);
     const { deleted, merged, seeds } = aig.replace(root, lit);
+    const ops = aig.log;
+    aig.log = null;
     return {
         newLit: lit,
         created: created.filter(id => !aig.dead[id]),
         deleted,
         cascade: merged.length - 1,
         seeds,
+        ops,
     };
 }
 

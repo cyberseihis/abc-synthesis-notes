@@ -24,6 +24,7 @@ export function resubPass(aig, opts, tr) {
 
     for (let id = 1; id < nNodes; id++) {
         if (!aig.isAnd(id) || aig.dead[id]) continue;
+        if (opts.only && !opts.only.has(id)) continue;
         const D = tr.begin(id);
         let leaves = null, cone = null;
         const bail = (outcome, gain = 0) => {
@@ -43,7 +44,7 @@ export function resubPass(aig, opts, tr) {
         if (D) D.before = window(aig, [id], leaves, cone);
         const ch = commitGraph(aig, id, res.graph);
         lk.afterReplace(ch.seeds);
-        tr.commit({ gain: res.gain, kind: res.kind, created: ch.created, deleted: ch.deleted, leaves, newLit: ch.newLit });
+        tr.commit({ gain: res.gain, kind: res.kind, created: ch.created, deleted: ch.deleted, ops: ch.ops, leaves, newLit: ch.newLit });
         tr.count('resub:' + res.kind);
         tr.end('resubstituted', res.gain);
         if (D) D.change = ch;

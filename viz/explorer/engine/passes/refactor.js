@@ -21,6 +21,7 @@ export function refactorPass(aig, opts, tr) {
 
     for (let id = 1; id < nNodes; id++) {
         if (!aig.isAnd(id) || aig.dead[id]) continue;
+        if (opts.only && !opts.only.has(id)) continue;
         const D = tr.begin(id);
         let leaves = null, cone = null;
         const bail = (outcome, gain = 0) => {
@@ -55,7 +56,7 @@ export function refactorPass(aig, opts, tr) {
             if (D) { D.constant = TT.isConst0(truth) ? 0 : 1; D.mffc = cone0; D.saved = gain; D.before = window(aig, [id], leaves, cone0); }
             const ch = commitGraph(aig, id, g);
             lk.afterReplace(ch.seeds);
-            tr.commit({ gain, kind: 'constant', created: ch.created, deleted: ch.deleted, leaves, newLit: ch.newLit });
+            tr.commit({ gain, kind: 'constant', created: ch.created, deleted: ch.deleted, ops: ch.ops, leaves, newLit: ch.newLit });
             tr.end('replaced by constant', gain);
             if (D) D.change = ch;
             tr.finish(() => window(aig, [ch.newLit >> 1], leaves, []));
@@ -87,7 +88,7 @@ export function refactorPass(aig, opts, tr) {
         if (D) D.before = window(aig, [id], leaves, cone);
         const ch = commitGraph(aig, id, graph);
         lk.afterReplace(ch.seeds);
-        tr.commit({ gain, kind: `${nVars}-leaf cut`, created: ch.created, deleted: ch.deleted, leaves, newLit: ch.newLit });
+        tr.commit({ gain, kind: `${nVars}-leaf cut`, created: ch.created, deleted: ch.deleted, ops: ch.ops, leaves, newLit: ch.newLit });
         tr.end('refactored', gain);
         if (D) D.change = ch;
         tr.finish(() => window(aig, [ch.newLit >> 1], leaves, ch.created));

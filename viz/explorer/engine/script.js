@@ -89,8 +89,8 @@ const PASS_FNS = {
 
 // In-place passes mutate the AIG they are given; rebuild passes return a new
 // one. Either way the result is compacted into a snapshot afterwards.
-function runOne(cmd, input, tr) {
-    const opts = parseOpts(cmd.pass, cmd.args);
+function runOne(cmd, input, tr, extra = {}) {
+    const opts = { ...parseOpts(cmd.pass, cmd.args), ...extra };
     if (cmd.pass === 'strash') {
         // ABC: a logic network is strashed node by node in DFS order and keeps
         // that creation order; an AIG read from AIGER is re-strashed in DFS order
@@ -125,26 +125,45 @@ export class Session {
     run(cmds, onProgress) {
         if (!cmds.length || cmds[0].pass !== 'strash') cmds = [{ pass: 'strash', args: [], text: 'strash', implicit: true }, ...cmds];
         for (let i = 0; i < cmds.length; i++) {
-            const cmd = cmds[i];
-            const tr = new PassTracer();
-            const t0 = now();
-            const input = this.inputOf(i);
-            const out = runOne(cmd, input, tr);
-            const ms = now() - t0;
-            const { snap, map } = out.aig.compact(out.order || 'dfs', { sortFanouts: !!out.sortFanouts });
-            const before = input.snap ? snapshotStats(input.snap) : null;
-            const after = snapshotStats(snap);
-            const rec = {
-                index: i, cmd: cmd.text, pass: cmd.pass, implicit: !!cmd.implicit,
-                before, after, ms,
-                visits: tr.visits, commits: tr.commits, counters: tr.counters,
-                diff: diffInfo(input.snap, out, map, tr),
-            };
-            this.passes.push(rec);
-            this.snaps.push(snap);
+            const rec = this._runAt(i, cmds[i]);
             if (onProgress) onProgress(i, rec);
         }
         return this.passes;
+    }
+
+    // Interactive use: run one command on top of the state after pass `base`
+    // (dropping any later history). `extra` are engine options such as
+    // { only: Set(nodeIds) } to visit only some nodes.
+    apply(cmd, base = this.passes.length - 1, extra = {}) {
+        this.passes.length = base + 1;
+        this.snaps.length = base + 1;
+        return this._runAt(base + 1, cmd, extra);
+    }
+
+    _runAt(i, cmd, extra = {}) {
+        const tr = new PassTracer();
+        const t0 = now();
+        const input = this.inputOf(i);
+        const out = runOne(cmd, input, tr, extra);
+        const ms = now() - t0;
+        const { snap, map } = out.aig.compact(out.order || 'dfs', { sortFanouts: !!out.sortFanouts });
+        const before = input.snap ? snapshotStats(input.snap) : null;
+        const after = snapshotStats(snap);
+        const rec = {
+            index: i, cmd: cmd.text, pass: cmd.pass, implicit: !!cmd.implicit, extra,
+            before, after, ms,
+            visits: tr.visits, commits: tr.commits, counters: tr.counters,
+            diff: diffInfo(input.snap, out, map, tr),
+            // how node ids continue into the next pass: for in-place passes,
+            // working id (input ids plus nodes created during the pass) ->
+            // output id; for rebuilding passes, input id -> output id of the
+            // node it became (several inputs can merge into one)
+            remap: remapOf(input.snap, out, map),
+            inPlace: !!out.inPlace,
+        };
+        this.passes[i] = rec;
+        this.snaps[i] = snap;
+        return rec;
     }
 
     // Candidate-level detail for visit `v` of pass `i`.
@@ -152,13 +171,26 @@ export class Session {
         const cmd = { pass: this.passes[i].pass, args: parseScript(this.passes[i].cmd)[0].args };
         const tr = new PassTracer({ visit: v });
         try {
-            runOne(cmd, this.inputOf(i), tr);
+            runOne(cmd, this.inputOf(i), tr, this.passes[i].extra || {});
         } catch (e) {
             if (e instanceof ProbeDone) return e.result;
             throw e;
         }
         return null;
     }
+}
+
+function remapOf(inSnap, out, map) {
+    if (!inSnap) return null;
+    if (out.inPlace) return Int32Array.from(map);
+    const nIn = inSnap.piNames.length + 1 + inSnap.ands.length / 2;
+    const r = new Int32Array(nIn).fill(-1);
+    for (let id = 0; id < nIn; id++) {
+        const l = out.origMap ? out.origMap[id] : undefined;
+        if (l === undefined || l < 0) continue;
+        r[id] = map[l >> 1];
+    }
+    return r;
 }
 
 function now() {

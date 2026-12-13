@@ -24,6 +24,7 @@ export function rewritePass(aig, opts, tr) {
 
     for (let id = 1; id < nNodes; id++) {
         if (!aig.isAnd(id) || aig.dead[id]) continue;
+        if (opts.only && !opts.only.has(id)) continue;
         const D = tr.begin(id);
         let best = null;
         const bail = (outcome, gain = 0) => {
@@ -122,7 +123,7 @@ export function rewritePass(aig, opts, tr) {
         lk.afterReplace(ch.seeds);
         tr.count('nodesRewritten');
         tr.commit({
-            gain: gainBest, kind: `class ${best.npnClass}`, created: ch.created, deleted: ch.deleted,
+            gain: gainBest, kind: `class ${best.npnClass}`, created: ch.created, deleted: ch.deleted, ops: ch.ops,
             leaves: best.fanins.map(l => l >> 1), faninLits: best.fanins.slice(), graph: best.graphIndex, newLit: ch.newLit,
         });
         tr.end('rewritten', gainBest);

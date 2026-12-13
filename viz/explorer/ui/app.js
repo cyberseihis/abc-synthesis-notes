@@ -1,679 +1,860 @@
-// Explorer controller: loads circuits, runs scripts in the worker, and lets
-// you move between four levels of detail:
-//   script    — one row per pass, sizes over the script
-//   pass      — every node one pass visited, before/after of the whole AIG
-//   visit     — one node visit: the decision and the AIG around it
-//   cand      — one candidate (cut, stage, SAT call) inside that decision
+// ABC Lab controller.
+//
+// History is a sequence of passes; each pass is a sequence of steps (one per
+// committed change for in-place passes, one "transform" for passes that
+// rebuild the AIG). Every point of the history has a global position; the
+// scene always shows the AIG at the current position and moves there step
+// by step, animated during playback, instantly when scrubbing far.
 
-import { GraphView } from './graph.js';
+import { Scene } from './scene.js';
+import { Renderer } from './render.js';
+import { Timeline, PASS_COLORS } from './timeline.js';
+import { GraphState, invertRemap } from './graphstate.js';
+import { sfx } from './audio.js';
 import { PASS_INFO, passHTML, buildView, esc } from './inspect.js';
+import { GraphView, decGraphWindow } from './graph.js';
 import { GENERATORS, generate } from '../engine/generators.js';
 import { PRESETS } from '../engine/script.js';
 
 const $ = (s) => document.querySelector(s);
 
-// ---- worker RPC -------------------------------------------------------------
+// ---- worker -------------------------------------------------------------------
 
 const worker = new Worker(new URL('./worker.js', import.meta.url), { type: 'module' });
 let rpcId = 0;
 const pending = new Map();
 worker.onmessage = (e) => {
-    const m = e.data;
-    if (m.type === 'progress') { onProgress(m.pass); return; }
-    const p = pending.get(m.id);
+    const m = e.data, p = pending.get(m.id);
     if (!p) return;
     pending.delete(m.id);
     if (m.ok) p.resolve(m.result); else p.reject(new Error(m.error));
 };
-worker.onerror = (e) => setStatus(`Worker error: ${e.message}`, 'error');
-function call(type, args = {}, transfer = []) {
+const call = (type, args = {}) => new Promise((resolve, reject) => {
     const id = ++rpcId;
-    return new Promise((resolve, reject) => {
-        pending.set(id, { resolve, reject });
-        worker.postMessage({ id, type, ...args }, transfer);
-    });
+    pending.set(id, { resolve, reject });
+    worker.postMessage({ id, type, ...args });
+});
+
+// ---- state --------------------------------------------------------------------
+
+const scene = new Scene();
+const renderer = new Renderer($('#view'), scene);
+const S = {
+    circuit: null,
+    hist: [],            // { rec, snap, n, gains }
+    pos: 0,              // global position in the history
+    playing: false,
+    speed: 2,            // index into SPEEDS
+    queue: [],           // commands waiting to run
+    busy: false,         // a command is running in the worker
+    target: null,        // selected node id (local mode)
+    follow: true,
+    inspector: false,
+    resubK: 8,
+    streak: 0,
+    preview: null,       // step being previewed { pass, k }
+    loadedAnds: 0,
+};
+const SPEEDS = [
+    { label: '¼×', rate: 1.2 }, { label: '½×', rate: 3 }, { label: '1×', rate: 7 }, { label: '2×', rate: 16 },
+    { label: '4×', rate: 40 }, { label: '8×', rate: 110 }, { label: '∞', rate: Infinity },
+];
+
+const timeline = new Timeline($('#timeline'), {
+    onSeek: (pass, k, dragging) => { pause(); seekTo(startOf(pass) + k, { animate: !dragging }); },
+    onHover: (h, e) => {
+        const tip = $('#tl-tip');
+        if (!h || !e) { tip.hidden = true; return; }
+        const H = S.hist[h.pass];
+        const c = H.rec.inPlace && H.rec.commits[Math.min(h.k, H.rec.commits.length) - 1];
+        tip.hidden = false;
+        tip.style.left = `${Math.min(e.clientX, window.innerWidth - 240)}px`;
+        tip.textContent = `${H.rec.cmd} · ${H.rec.after.ands} ANDs` + (c ? ` · step ${h.k}/${H.n}: n${c.node} ${c.kind || ''} −${c.gain}` : '');
+    },
+});
+
+// ---- positions ------------------------------------------------------------------
+
+const startOf = (i) => { let s = 0; for (let j = 0; j < i; j++) s += S.hist[j].n; return s; };
+const endOf = (i) => startOf(i) + S.hist[i].n;
+const total = () => S.hist.reduce((s, h) => s + h.n, 0);
+
+// pass containing the step that moves pos -> pos + 1
+function stepAt(pos) {
+    let s = 0;
+    for (let i = 0; i < S.hist.length; i++) {
+        if (pos < s + S.hist[i].n) return { i, k: pos - s };
+        s += S.hist[i].n;
+    }
+    return null;
+}
+// (pass, k) to show for a position: the first pass that ends at or after it
+function where(pos) {
+    let s = 0;
+    for (let i = 0; i < S.hist.length; i++) {
+        const e = s + S.hist[i].n;
+        if (pos <= e) return { pass: i, k: pos - s };
+        s = e;
+    }
+    const i = S.hist.length - 1;
+    return { pass: i, k: S.hist[i] ? S.hist[i].n : 0 };
 }
 
-// ---- state ------------------------------------------------------------------
+// ---- moving the scene one step ----------------------------------------------------
 
-const state = {
-    circuit: null,       // {name, model, kind, stats}
-    passes: [],
-    level: 'script',
-    pass: -1,
-    visit: -1,
-    cand: -1,
-    sub: 0,
-    detail: null,
-    view: null,
-    commitsOnly: true,
-    busy: false,
+function stepForward(animate) {
+    const st = stepAt(S.pos);
+    if (!st) return null;
+    const H = S.hist[st.i], rec = H.rec;
+    const hooks = scene.hooks('new', !animate);
+    let commit = null;
+    if (rec.inPlace) {
+        if (rec.commits.length) {
+            commit = rec.commits[st.k];
+            scene.g.apply(commit.ops, hooks);
+            // local mode: keep aiming at what replaced the node
+            if (rec.only && scene.g.nodes.has(commit.newLit >> 1) && scene.g.nodes.get(commit.newLit >> 1).t === 'and') S.target = commit.newLit >> 1;
+        }
+        if (st.k + 1 === H.n) renumber(rec.remap);
+    } else {
+        transform(H, S.hist[st.i - 1].snap, rec.remap, false, animate);
+        if (animate) renderer.autoFit();
+    }
+    S.pos++;
+    return { st, commit };
+}
+
+function stepBack(animate) {
+    if (S.pos <= 0) return null;
+    const st = stepAt(S.pos - 1);
+    const H = S.hist[st.i], rec = H.rec;
+    const hooks = scene.hooks('patched', !animate);
+    if (rec.inPlace) {
+        if (st.k + 1 === H.n) renumber(invertRemap(rec.remap));
+        if (rec.commits.length) scene.g.revert(rec.commits[st.k].ops, hooks);
+    } else {
+        transform(H, S.hist[st.i - 1].snap, rec.remap, true, animate);
+    }
+    S.pos--;
+    return st;
+}
+
+// end of an in-place pass: node ids are renumbered; carry drawing state along
+function renumber(remap) {
+    const old = scene.vis;
+    scene.g.renumber(remap);
+    const vis = new Map();
+    for (const [id, v] of old) {
+        const nid = id < remap.length ? remap[id] : -1;
+        if (nid >= 0) vis.set(nid, v);
+    }
+    scene.vis = vis;
+    if (S.target !== null) S.target = S.target < remap.length && remap[S.target] >= 0 ? remap[S.target] : null;
+    scene.changed();
+}
+
+// passes that rebuild the AIG (balance, fraig): swap the graph, carrying the
+// drawing state of every node to what it became (merged nodes collapse)
+function transform(H, prevSnap, remap, backwards, animate) {
+    if (!backwards) {
+        const firstOld = new Map();
+        remap.forEach((nid, old) => { if (nid >= 0 && !firstOld.has(nid)) firstOld.set(nid, old); });
+        scene.setGraph(GraphState.fromSnap(H.snap), (id) => firstOld.has(id) ? firstOld.get(id) : null, { stagger: animate });
+        if (S.target !== null) S.target = remap[S.target] >= 0 ? remap[S.target] : null;
+    } else {
+        scene.setGraph(GraphState.fromSnap(prevSnap), (id) => remap[id] >= 0 ? remap[id] : null, { stagger: animate });
+        S.target = null;
+    }
+    if (!animate) { scene.ghosts = []; for (const v of scene.vis.values()) { v.x = v.tx; v.y = v.ty; v.a = v.ta; v.s = v.ts; } }
+}
+
+// jump anywhere: unit steps without effects, then let things ease into place
+function seekTo(pos, { animate = true } = {}) {
+    pos = Math.max(0, Math.min(total(), pos));
+    if (pos === S.pos) { refreshUI(); return; }
+    clearPreview();
+    const far = Math.abs(pos - S.pos) > 1;
+    while (S.pos < pos) stepForward(!far && animate);
+    while (S.pos > pos) stepBack(!far && animate);
+    scene.layout({ keepDx: true });
+    if (far) settle();
+    refreshUI();
+}
+
+function settle() {
+    for (const v of scene.vis.values()) { v.flash = null; }
+    scene.ghosts = []; scene.particles = []; scene.floaters = []; scene.pulses = [];
+}
+
+// ---- playback -------------------------------------------------------------------------
+
+let playTimer = 0, playPhase = 'idle', lastTick = 0;
+
+function play() {
+    if (S.pos >= total()) { if (!S.queue.length) return; }
+    S.playing = true;
+    playPhase = 'next';
+    lastTick = 0;
+    refreshTransport();
+}
+function pause() {
+    S.playing = false;
+    clearPreview();
+    refreshTransport();
+}
+function clearPreview() {
+    if (S.preview) { renderer.hl = new Map(); S.preview = null; }
+}
+
+function tickPlayback(t) {
+    if (!S.playing) return;
+    const rate = SPEEDS[S.speed].rate;
+    const interval = rate === Infinity ? 0 : 1000 / rate;
+    if (t - lastTick < (playPhase === 'commit' ? interval * 0.45 : interval * 0.55)) return;
+    lastTick = t;
+    if (S.pos >= total()) {
+        // reached the end: run whatever is queued, otherwise stop
+        if (S.queue.length && !S.busy) runNext();
+        else if (!S.busy) pause();
+        return;
+    }
+    if (rate === Infinity) {
+        // fast-forward to the end of the current pass
+        const st = stepAt(S.pos);
+        seekTo(endOf(st.i), { animate: false });
+        afterPass(st.i);
+        return;
+    }
+    const st = stepAt(S.pos);
+    const H = S.hist[st.i];
+    const c = H.rec.inPlace && H.rec.commits.length ? H.rec.commits[st.k] : null;
+    if (playPhase === 'next' && c && rate <= 20) {
+        // preview: what is about to change
+        const hl = new Map();
+        for (const id of c.leaves) hl.set(id, 'leaf');
+        for (const id of c.deleted) if (scene.g.nodes.has(id)) hl.set(id, 'doomed');
+        hl.set(c.node, 'root');
+        renderer.hl = hl;
+        S.preview = st;
+        const v = scene.vis.get(c.node);
+        if (v && S.follow) renderer.follow(v.tx, v.ty);
+        playPhase = 'commit';
+        refreshUI(false);
+        return;
+    }
+    clearPreview();
+    const r = stepForward(true);
+    playPhase = 'next';
+    if (r && r.commit) {
+        S.streak++;
+        const root = r.commit.newLit >> 1;
+        const at = scene.g.nodes.has(root) ? root : r.commit.node;
+        if (rate <= 45 || S.streak % 4 === 0) scene.float(at, r.commit.gain > 0 ? `−${r.commit.gain}` : '±0', r.commit.gain > 0 ? '#4ee59a' : '#8fa1b5');
+        if (r.commit.gain > 0) sfx.commit(r.commit.gain, S.streak); else sfx.zero();
+        const v = scene.vis.get(at);
+        if (v && S.follow && rate <= 20) renderer.follow(v.tx, v.ty);
+    }
+    if (r && S.pos === endOf(r.st.i)) afterPass(r.st.i);
+    refreshUI(false);
+}
+
+function afterPass(i) {
+    const rec = S.hist[i].rec;
+    const d = rec.before ? rec.after.ands - rec.before.ands : 0;
+    sfx.passDone(d);
+    S.streak = 0;
+    // tidy the drawing once a pass is complete
+    scene.layout({ full: true, keepDx: true });
+    renderer.autoFit();
+    if (S.queue.length && S.pos === total()) runNext();
+}
+
+// ---- running commands -------------------------------------------------------------------
+
+const KEYMAP = {
+    b: { text: () => 'b', name: 'balance', global: true },
+    w: { text: (z) => z ? 'rwz' : 'rw', name: 'rewrite' },
+    f: { text: (z) => z ? 'rfz' : 'rf', name: 'refactor' },
+    r: { text: (z) => `${z ? 'rsz' : 'rs'} -K ${S.resubK} -N 2`, name: 'resub' },
+    g: { text: () => 'fraig', name: 'fraig', global: true },
 };
-const detailCache = new Map();
-const snapCache = new Map();
 
-const paneA = new GraphView($('#pane-a .graph'), { onNodeClick: (n) => onGraphClick(n, paneA) });
-const paneB = new GraphView($('#pane-b .graph'), { onNodeClick: (n) => onGraphClick(n, paneB) });
+function enqueue(texts, { local = true } = {}) {
+    sfx.unlock();
+    for (const t of texts) S.queue.push({ text: t, only: local && S.target !== null && !/^(b|balance|fraig|strash)\b/.test(t) ? [S.target] : null });
+    timeline.set(timelinePasses(), where(S.pos), S.queue.map(q => q.text));
+    // while playing, the queue runs when playback reaches the end
+    if (!S.busy && !S.playing) {
+        // finish (instantly) whatever pass the playhead is inside, then go
+        const st = S.pos < total() ? stepAt(S.pos) : null;
+        if (st && S.pos !== startOf(st.i)) seekTo(endOf(st.i), { animate: false });
+        runNext();
+    }
+}
 
-function setStatus(text, cls = '') {
+async function runNext() {
+    if (S.busy || !S.queue.length) return;
+    const q = S.queue.shift();
+    // base: the pass whose end the playhead sits on
+    let base = S.hist.length - 1;
+    for (let i = 0; i < S.hist.length; i++) if (endOf(i) === S.pos) { base = i; break; }
+    if (S.pos < total() && endOf(base) !== S.pos) {
+        // inside a pass: complete it first
+        const st = stepAt(S.pos);
+        seekTo(endOf(st.i), { animate: false });
+        base = st.i;
+    }
+    // ids for local mode must be the ids at the end of `base`
+    if (q.only && S.target === null) q.only = null;
+    if (q.only) q.only = [S.target];
+    S.busy = true;
+    setStatus(`running ${q.text}${q.only ? ` on n${q.only[0]}` : ''}…`, 'busy');
+    const dropped = S.hist.length - 1 - base;
+    try {
+        const r = await call('apply', { text: q.text, base, only: q.only });
+        S.hist.length = base + 1;
+        probeCache.clear();
+        const rec = r.pass;
+        const n = rec.inPlace ? Math.max(1, rec.commits.length) : 1;
+        S.hist.push({ rec, snap: r.snap, n, gains: rec.commits.map(c => c.gain) });
+        const d = rec.after.ands - rec.before.ands, dl = rec.after.levels - rec.before.levels;
+        log(`${q.text}${q.only ? ` @n${q.only[0]}` : ''}`, `and ${rec.before.ands} → ${rec.after.ands} (${fmtD(d)})  lev ${rec.before.levels} → ${rec.after.levels} (${fmtD(dl)})  ${rec.commits.length} change${rec.commits.length === 1 ? '' : 's'}  ${rec.ms.toFixed(0)} ms`, d < 0 || dl < 0 ? 'good' : '');
+        if (dropped > 0) toast(`Branched: ${dropped} later step${dropped === 1 ? '' : 's'} replaced`);
+        if (q.only && !rec.commits.length) {
+            const o = rec.visits.outcomes[rec.visits.out[0]] || 'not visited';
+            toast(`n${q.only[0]}: ${rec.cmd} found nothing (${o}). Press I to see why.`, 'warn');
+            sfx.nothing();
+        }
+        setStatus('');
+        S.busy = false;
+        refreshUI();
+        play();
+    } catch (e) {
+        S.busy = false;
+        S.queue = [];
+        setStatus('');
+        toast(e.message, 'bad');
+        log(q.text, e.message, 'bad');
+        refreshUI();
+    }
+}
+
+const fmtD = (d) => d > 0 ? `+${d}` : d < 0 ? `−${-d}` : '±0';
+
+// ---- loading ---------------------------------------------------------------------------
+
+async function loadCircuit(name, bytes, label) {
+    pause();
+    S.queue = [];
+    S.target = null;
+    setStatus(`reading ${label || name}…`, 'busy');
+    try {
+        const r = await call('load', { name, data: bytes });
+        S.circuit = r;
+        S.hist = [{ rec: r.pass, snap: r.snap, n: 0, gains: [] }];
+        probeCache.clear();
+        S.pos = 0;
+        S.loadedAnds = r.pass.after.ands;
+        scene.setGraph(GraphState.fromSnap(r.snap));
+        scene.vis.forEach(v => { v.x = v.tx; v.y = v.ty; v.a = 0; v.delay = performance.now() + Math.random() * 300; });
+        renderer.fit(true);
+        renderer.cam.z *= 0.6;
+        renderer.fit(false);
+        $('#circuit-name').textContent = label || r.name;
+        const s = r.pass.after;
+        log(`read ${r.name}`, `${r.kind}: ${s.pis} in, ${s.pos} out${s.latches ? `, ${s.latches} latches` : ''} · strash → ${s.ands} ANDs, ${s.levels} levels`, '');
+        setStatus('');
+        closeMenu();
+        refreshUI();
+        try { localStorage.setItem('abclab.last', JSON.stringify({ name, label })); } catch { /* ignore */ }
+    } catch (e) {
+        setStatus('');
+        toast(e.message, 'bad');
+    }
+}
+
+const EXAMPLES = [
+    { group: 'Warm-up', items: [
+        ['aoi3.blif', 'aoi3', 'f = ab + ad + cd', 5], ['maj.blif', 'maj', '3-input majority', 5], ['refactor_win.blif', 'refactor_win', 'a cone refactor loves', 7],
+        ['resub_win.blif', 'resub_win', 'resub finds a divisor', 4], ['fraig_eq.blif', 'fraig_eq', 'duplicate logic', 4], ['seq.blif', 'seq', 'with latches', 2],
+    ].map(([f, t, d, n]) => ({ title: t, desc: d, ands: n, url: `explorer/examples/${f}` })) },
+    { group: 'Real designs · EPFL', items: [
+        ['ctrl', 'ALU control', 174], ['int2float', 'int → float', 260], ['router', 'XY router', 257], ['dec', 'decoder', 304], ['cavlc', 'CAVLC coder', 693],
+        ['priority', 'priority encoder', 978], ['adder', '128-bit adder', 1020], ['i2c', 'I²C controller', 1342], ['max', 'max of 4 × 128b', 2865], ['bar', 'barrel shifter', 3336],
+    ].map(([f, d, n]) => ({ title: f, desc: d, ands: n, url: `explorer/examples/epfl/${f}.aig` })) },
+];
+
+function buildMenu() {
+    const box = $('#menu-cards');
+    box.innerHTML = '';
+    for (const g of EXAMPLES) {
+        const h = document.createElement('h3'); h.textContent = g.group; box.appendChild(h);
+        const grid = document.createElement('div'); grid.className = 'cards';
+        for (const it of g.items) {
+            const b = document.createElement('button');
+            b.className = 'card';
+            b.innerHTML = `<span class="card-title">${esc(it.title)}</span><span class="card-desc">${esc(it.desc)}</span><span class="card-meta">${it.ands} ANDs</span>`;
+            b.addEventListener('click', async () => {
+                sfx.unlock(); sfx.key();
+                const r = await fetch(it.url, { cache: 'no-cache' });
+                if (!r.ok) { toast(`could not fetch ${it.url}`, 'bad'); return; }
+                loadCircuit(it.url.split('/').pop(), new Uint8Array(await r.arrayBuffer()), it.title);
+            });
+            grid.appendChild(b);
+        }
+        box.appendChild(grid);
+    }
+    const h = document.createElement('h3'); h.textContent = 'Generate'; box.appendChild(h);
+    const grid = document.createElement('div'); grid.className = 'cards';
+    for (const [k, gdef] of Object.entries(GENERATORS)) {
+        const [pk, pv] = Object.entries(gdef.params)[0];
+        const card = document.createElement('div');
+        card.className = 'card gen';
+        card.innerHTML = `<span class="card-title">${esc(gdef.label)}</span><label class="card-desc">${pk} <input type="range" min="2" max="${pk === 'sel' ? 6 : 24}" value="${pv}"><output>${pv}</output></label><button class="go">build</button>`;
+        const inp = card.querySelector('input'), out = card.querySelector('output');
+        inp.addEventListener('input', () => { out.textContent = inp.value; });
+        card.querySelector('.go').addEventListener('click', () => {
+            sfx.unlock(); sfx.key();
+            const g = generate(k, { [pk]: Number(inp.value) });
+            loadCircuit(g.name, new TextEncoder().encode(g.text), `${k}-${inp.value}`);
+        });
+        grid.appendChild(card);
+    }
+    box.appendChild(grid);
+}
+
+function openMenu() { $('#menu').hidden = false; pause(); }
+function closeMenu() { if (S.circuit) $('#menu').hidden = true; }
+
+// ---- UI refresh --------------------------------------------------------------------------
+
+function timelinePasses() {
+    return S.hist.map((H, i) => ({
+        cmd: i === 0 ? 'load' : H.rec.cmd + (H.rec.only ? ` @${H.rec.only[0]}` : ''),
+        pass: H.rec.pass, n: H.n, gains: H.gains,
+        delta: H.rec.before ? H.rec.after.ands - H.rec.before.ands : 0,
+    }));
+}
+
+let hudAnds = 0, hudLev = 0, statVersion = -1;
+function refreshUI(full = true) {
+    if (full) timeline.set(timelinePasses(), where(S.pos), S.queue.map(q => q.text));
+    else timeline.setPos(where(S.pos));
+    refreshTransport();
+    renderSpark();
+    refreshTarget();
+    if (S.inspector) refreshInspector();
+}
+
+function refreshStats() {
+    if (statVersion === scene.version) return;
+    statVersion = scene.version;
+    let ands = 0;
+    for (const n of scene.g.nodes.values()) if (n.t === 'and') ands++;
+    const lev = scene.maxLevel;
+    const a = $('#stat-ands b'), l = $('#stat-lev b');
+    if (ands !== hudAnds) { bump('#stat-ands', ands < hudAnds ? 'down' : 'up'); hudAnds = ands; a.textContent = ands; }
+    if (lev !== hudLev) { bump('#stat-lev', lev < hudLev ? 'down' : 'up'); hudLev = lev; l.textContent = lev; }
+    const pct = S.loadedAnds ? (100 * (S.loadedAnds - ands) / S.loadedAnds) : 0;
+    $('#stat-saved b').textContent = `${pct >= 0 ? '' : '+'}${Math.abs(pct).toFixed(1)}%`;
+    $('#stat-saved').classList.toggle('good', pct > 0);
+}
+function bump(sel, dir) {
+    const el = $(sel);
+    el.classList.remove('down', 'up');
+    void el.offsetWidth;
+    el.classList.add(dir);
+}
+
+function refreshTransport() {
+    $('#btn-play').innerHTML = S.playing
+        ? '<svg viewBox="0 0 16 16"><rect x="3" y="2" width="3.5" height="12" rx="1"/><rect x="9.5" y="2" width="3.5" height="12" rx="1"/></svg>'
+        : '<svg viewBox="0 0 16 16"><path d="M4 2v12l10-6z"/></svg>';
+    $('#btn-play').classList.toggle('on', S.playing);
+    $('#speed').textContent = SPEEDS[S.speed].label;
+    const w = S.hist.length ? where(S.pos) : null;
+    $('#pos').textContent = w ? `${w.pass === 0 ? 'load' : S.hist[w.pass].rec.cmd} ${w.k}/${S.hist[w.pass].n}` : '';
+    document.querySelectorAll('[data-toggle]').forEach(b => {
+        const k = b.dataset.toggle;
+        const on = k === 'follow' ? S.follow : k === 'critical' ? renderer.showCritical : k === 'sound' ? !sfx.muted : k === 'inspector' ? S.inspector : false;
+        b.classList.toggle('on', on);
+    });
+    $('#key-r .sub').textContent = `resub K${S.resubK}`;
+}
+
+function refreshTarget() {
+    const chip = $('#target');
+    if (S.target === null || !scene.g.nodes.has(S.target)) { S.target = null; chip.hidden = true; renderer.selected = null; document.body.classList.remove('local'); return; }
+    chip.hidden = false;
+    renderer.selected = S.target;
+    document.body.classList.add('local');
+    const n = scene.g.nodes.get(S.target);
+    chip.innerHTML = `<b>TARGET n${S.target}</b> <span>level ${scene.level.get(S.target)} · W F R act on this node only · Esc to release</span>`;
+    void n;
+}
+
+function renderSpark() {
+    const cv = $('#spark');
+    const dpr = Math.min(2, window.devicePixelRatio || 1);
+    const W = cv.clientWidth, H = cv.clientHeight;
+    if (!W) return;
+    cv.width = W * dpr; cv.height = H * dpr;
+    const ctx = cv.getContext('2d');
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    const vals = S.hist.map(h => h.rec.after.ands);
+    if (vals.length < 2) return;
+    const mn = Math.min(...vals), mx = Math.max(...vals);
+    const x = (i) => 2 + (W - 4) * i / (vals.length - 1);
+    const y = (v) => mx === mn ? H / 2 : 3 + (H - 6) * (1 - (v - mn) / (mx - mn));
+    ctx.strokeStyle = '#43c6ff'; ctx.lineWidth = 1.5;
+    ctx.beginPath(); vals.forEach((v, i) => i ? ctx.lineTo(x(i), y(v)) : ctx.moveTo(x(i), y(v))); ctx.stroke();
+    const cur = where(S.pos).pass;
+    ctx.fillStyle = '#fff'; ctx.beginPath(); ctx.arc(x(cur), y(vals[cur]), 2.6, 0, Math.PI * 2); ctx.fill();
+}
+
+// ---- inspector -------------------------------------------------------------------------
+
+let inspectToken = 0;
+const svgView = new GraphView($('#insp-graph'), {});
+async function refreshInspector() {
+    const body = $('#insp-body');
+    if (!S.hist.length) { body.innerHTML = ''; return; }
+    const tok = ++inspectToken;
+    // the commit to explain: the one being previewed, else the last applied
+    let st = S.preview;
+    if (!st && S.pos > 0) st = stepAt(S.pos - 1);
+    if (!st) { body.innerHTML = passHTML(S.hist[0].rec); hookExport(body, 0); $('#insp-graph').hidden = true; return; }
+    const H = S.hist[st.i], rec = H.rec;
+    if (!rec.inPlace || !rec.commits.length) {
+        body.innerHTML = passHTML(rec);
+        hookExport(body, st.i);
+        $('#insp-graph').hidden = true;
+        return;
+    }
+    const c = rec.commits[st.k];
+    const head = `<div class="insp-head"><span class="pill" style="--c:${PASS_COLORS[rec.pass]}">${esc(rec.cmd)}</span> step ${st.k + 1} of ${rec.commits.length}</div>`;
+    if (S.playing) {
+        // no replays while playing: just what happened
+        body.innerHTML = head + `<h2>n${c.node}: ${esc(c.kind || '')}</h2><div class="verdict good">gain ${c.gain} · +${c.created.length} new · −${c.deleted.length} freed</div><p class="muted">Pause (space) for the full decision.</p>`;
+        $('#insp-graph').hidden = true;
+        return;
+    }
+    body.innerHTML = head + `<p class="muted">replaying ${esc(rec.cmd)} up to n${c.node}…</p>`;
+    const key = `${st.i}:${c.visit}`;
+    let D = probeCache.get(key);
+    if (!D) {
+        try { D = await call('probe', { pass: st.i, visit: c.visit }); probeCache.set(key, D); } catch (e) { body.textContent = e.message; return; }
+    }
+    if (tok !== inspectToken) return;
+    const view = buildView(rec, D);
+    const info = PASS_INFO[rec.pass];
+    let h = head + `<h2>${esc(view.title)}</h2>`;
+    if (S.cand >= 0 && view.candidates[S.cand]) {
+        h += `<p><a href="#" data-cand="-1">← all steps</a></p><p class="lede"><b>${esc(view.candidates[S.cand].label)}</b></p>` + view.candHTML(S.cand, S.sub);
+    } else {
+        h += view.overview();
+    }
+    h += `<p class="src">${esc(info.title)}</p>`;
+    body.innerHTML = h;
+    body.querySelectorAll('[data-cand]').forEach(el => el.addEventListener('click', (e) => {
+        e.preventDefault();
+        S.cand = Number(el.dataset.cand);
+        S.sub = S.cand >= 0 && view.defaultSub ? view.defaultSub(S.cand) : 0;
+        showCandidate(st, view);
+    }));
+    body.querySelectorAll('[data-sub]').forEach(el => el.addEventListener('click', () => { S.sub = Number(el.dataset.sub); showCandidate(st, view); }));
+    // side graph: the replacement under consideration
+    const panes = view.panes(S.cand >= 0 ? S.cand : -1, S.sub);
+    const b = panes.b && panes.b.win && panes.b.win.dec ? panes.b : null;
+    $('#insp-graph').hidden = !b;
+    if (b) { svgView.draw(b.win, b.label ? { label: (n) => b.label(n) || (n.t === 'and' ? String(n.id) : n.name) } : {}); svgView.highlight(b.hi || new Map()); }
+    $('#insp-graph-title').textContent = b ? `${b.title}${b.note ? ' · ' + b.note : ''}` : '';
+}
+const probeCache = new Map();
+S.cand = -1; S.sub = 0;
+
+// looking at a candidate: put the playhead just before that commit and paint
+// its cut / MFFC / divisors onto the circuit
+function showCandidate(st, view) {
+    pause();
+    const before = startOf(st.i) + st.k;
+    if (S.pos !== before) seekTo(before);
+    S.preview = st;
+    const panes = view.panes(S.cand, S.sub);
+    const hl = new Map();
+    const MAP = { root: 'root', leaf: 'leaf', mffc: 'doomed', cone: 'fanin', divisor: 'divisor', new: 'new', reuse: 'reuse', focus: 'focus', bad: 'doomed' };
+    if (panes.a && panes.a.hi) for (const [id, cls] of panes.a.hi) {
+        const list = Array.isArray(cls) ? cls : [cls];
+        const pick = list.includes('root') ? 'root' : list[0];
+        hl.set(id, MAP[pick] || 'focus');
+    }
+    renderer.hl = hl;
+    refreshUI(false);
+}
+
+function hookExport(body, i) {
+    // committed-change rows jump to that change
+    body.querySelectorAll('tr[data-visit]').forEach(tr => tr.addEventListener('click', () => {
+        const rec = S.hist[i].rec;
+        const k = rec.commits.findIndex(c => c.visit === Number(tr.dataset.visit));
+        if (k >= 0 && rec.inPlace) { pause(); seekTo(startOf(i) + k + 1); }
+    }));
+    body.querySelectorAll('button[data-export]').forEach(b => b.addEventListener('click', async () => {
+        const r = await call('export', { pass: i, format: b.dataset.export });
+        const a = document.createElement('a');
+        a.href = URL.createObjectURL(new Blob([r.data], { type: r.mime }));
+        a.download = r.name; a.click();
+        setTimeout(() => URL.revokeObjectURL(a.href), 5000);
+    }));
+}
+
+function toggleInspector(on = !S.inspector) {
+    S.inspector = on;
+    document.body.classList.toggle('insp-open', on);
+    S.cand = -1;
+    setTimeout(() => { renderer.resize(); timeline.layoutCache = null; timeline.draw(); }, 230);
+    if (on) refreshInspector();
+    refreshTransport();
+}
+
+// ---- console / log / toasts ---------------------------------------------------------------
+
+function log(cmd, msg, cls) {
+    const el = document.createElement('div');
+    el.className = `line ${cls || ''}`;
+    el.innerHTML = `<span class="prompt">abc&gt;</span> <span class="cmd">${esc(cmd)}</span> <span class="msg">${esc(msg)}</span>`;
+    const box = $('#log');
+    box.appendChild(el);
+    while (box.children.length > 60) box.firstChild.remove();
+    box.scrollTop = box.scrollHeight;
+}
+
+let toastTimer = 0;
+function toast(msg, cls = '') {
+    const t = $('#toast');
+    t.textContent = msg;
+    t.className = `show ${cls}`;
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => { t.className = ''; }, 3200);
+}
+function setStatus(msg, cls = '') {
     const s = $('#status');
-    s.textContent = text;
+    s.textContent = msg;
     s.className = cls;
 }
 
-// ---- circuit catalogue ------------------------------------------------------
-
-const EXAMPLES = [
-    ['Walkthrough examples', [
-        ['aoi3.blif', 'aoi3 — f = ab + ad + cd'], ['maj.blif', 'maj — 3-input majority'], ['maj4.blif', 'maj4 — 4-input majority SOP'],
-        ['chain.blif', 'chain — 5-input AND chain'], ['refactor_win.blif', 'refactor_win'], ['resub_win.blif', 'resub_win'],
-        ['fraig_eq.blif', 'fraig_eq — duplicate logic'], ['seq.blif', 'seq — with latches'],
-    ].map(([f, l]) => ({ id: `ex:${f}`, label: l, url: `explorer/examples/${f}` }))],
-    ['EPFL benchmarks (real designs)', [
-        ['ctrl', 174], ['int2float', 260], ['router', 257], ['dec', 304], ['cavlc', 693], ['priority', 978], ['adder', 1020], ['i2c', 1342], ['max', 2865], ['bar', 3336],
-    ].map(([f, n]) => ({ id: `epfl:${f}`, label: `${f} (${n} ANDs)`, url: `explorer/examples/epfl/${f}.aig` }))],
-    ['Generated', Object.entries(GENERATORS).map(([k, g]) => ({ id: `gen:${k}`, label: g.label, gen: k }))],
-];
-
-function fillSelectors() {
-    const sel = $('#circuit-select');
-    for (const [group, items] of EXAMPLES) {
-        const og = document.createElement('optgroup');
-        og.label = group;
-        for (const it of items) {
-            const o = document.createElement('option');
-            o.value = it.id; o.textContent = it.label;
-            og.appendChild(o);
-        }
-        sel.appendChild(og);
-    }
-    const up = document.createElement('option');
-    up.value = 'file'; up.textContent = '(opened file)'; up.hidden = true;
-    sel.appendChild(up);
-    const ps = $('#preset-select');
-    ps.innerHTML = '<option value="">presets…</option>' + Object.entries(PRESETS).map(([k, v]) => `<option value="${esc(v)}">${esc(k)}</option>`).join('');
+function runConsole(text) {
+    text = text.trim();
+    if (!text) return;
+    const [w, ...rest] = text.split(/\s+/);
+    if (w === 'help' || w === '?') { toggleHelp(true); return; }
+    if (w === 'load' || w === 'open') { openMenu(); return; }
+    if (w === 'clear') { $('#log').innerHTML = ''; return; }
+    const script = PRESETS[text] || text;
+    const cmds = script.split(/[;\n]/).map(s => s.trim()).filter(Boolean);
+    void rest;
+    enqueue(cmds, { local: false });
 }
 
-function findItem(id) {
-    for (const [, items] of EXAMPLES) for (const it of items) if (it.id === id) return it;
-    return null;
-}
+function toggleHelp(on = $('#help').hidden) { $('#help').hidden = !on; }
 
-function genParams(kind) {
-    const g = GENERATORS[kind];
-    const box = $('#gen-params');
-    box.innerHTML = '';
-    for (const [k, v] of Object.entries(g.params)) {
-        const lab = document.createElement('label');
-        lab.textContent = k;
-        const inp = document.createElement('input');
-        inp.type = 'number'; inp.min = 1; inp.max = k === 'sel' ? 8 : 64; inp.value = v; inp.dataset.param = k;
-        inp.addEventListener('change', () => loadSelected());
-        lab.appendChild(inp);
-        box.appendChild(lab);
-    }
-    box.hidden = false;
-}
+// ---- input ----------------------------------------------------------------------------------
 
-async function loadSelected() {
-    const id = $('#circuit-select').value;
-    const it = findItem(id);
-    if (!it) return;
-    try {
-        if (it.gen) {
-            if ($('#gen-params').dataset.kind !== it.gen) { genParams(it.gen); $('#gen-params').dataset.kind = it.gen; }
-            const params = {};
-            $('#gen-params').querySelectorAll('input').forEach(i => { params[i.dataset.param] = Math.max(1, Math.min(Number(i.max), Number(i.value) || 1)); });
-            const g = generate(it.gen, params);
-            await loadData(g.name, new TextEncoder().encode(g.text));
-        } else {
-            $('#gen-params').hidden = true; $('#gen-params').dataset.kind = '';
-            setStatus(`Fetching ${it.label}…`, 'busy');
-            const r = await fetch(it.url, { cache: 'no-cache' });
-            if (!r.ok) throw new Error(`could not fetch ${it.url} (${r.status})`);
-            await loadData(it.url.split('/').pop(), new Uint8Array(await r.arrayBuffer()));
-        }
-    } catch (e) {
-        setStatus(e.message, 'error');
-    }
-}
-
-async function loadData(name, bytes) {
-    setStatus(`Reading ${name}…`, 'busy');
-    const info = await call('load', { name, data: bytes });
-    state.circuit = info;
-    state.passes = [];
-    detailCache.clear();
-    snapCache.clear();
-    const s = info.stats;
-    setStatus(`${info.name}: ${info.kind}, ${s.inputs} inputs, ${s.outputs} outputs${s.latches ? `, ${s.latches} latches` : ''}, ${s.nodes} nodes. Running…`, 'busy');
-    await runScript();
-}
-
-// ---- running ----------------------------------------------------------------
-
-async function runScript() {
-    if (!state.circuit) return;
-    const script = $('#script-input').value.trim();
-    state.busy = true;
-    $('#run-button').disabled = true;
-    state.passes = [];
-    detailCache.clear();
-    snapCache.clear();
-    renderPassList();
-    const t0 = performance.now();
-    try {
-        const res = await call('run', { script });
-        state.passes = res.passes;
-        const last = state.passes[state.passes.length - 1].after;
-        const first = state.passes[0].after;
-        setStatus(`${state.circuit.name}: ${first.ands} → ${last.ands} ANDs, ${first.levels} → ${last.levels} levels in ${state.passes.length} passes (${((performance.now() - t0) / 1000).toFixed(1)} s).`);
-        writeHash();
-        const restore = pendingHash;
-        pendingHash = null;
-        if (restore && restore.pass !== undefined && restore.pass < state.passes.length) {
-            await goPass(restore.pass);
-            if (restore.visit !== undefined && restore.visit >= 0) {
-                await goVisit(restore.visit);
-                if (restore.cand !== undefined && restore.cand >= 0) goCand(restore.cand);
-            }
-        } else {
-            goScript();
-        }
-    } catch (e) {
-        setStatus(e.message, 'error');
-        renderPassList();
-    } finally {
-        state.busy = false;
-        $('#run-button').disabled = false;
-    }
-}
-
-function onProgress(p) {
-    state.passes[p.index] = p;
-    setStatus(`Running… pass ${p.index + 1}: ${p.cmd} → ${p.after.ands} ANDs`, 'busy');
-    renderPassList();
-}
-
-// ---- left panel: passes and chart -------------------------------------------
-
-function renderPassList() {
-    const ol = $('#pass-list');
-    ol.innerHTML = '';
-    state.passes.forEach((p, i) => {
-        if (!p) return;
-        const li = document.createElement('li');
-        li.className = (i === state.pass && state.level !== 'script' ? 'current ' : '') + (p.implicit ? 'implicit' : '');
-        const d = p.before ? p.after.ands - p.before.ands : 0;
-        const dl = p.before ? p.after.levels - p.before.levels : 0;
-        li.innerHTML = `<span class="idx">${i}</span><span class="cmd" title="${esc(p.cmd)}">${esc(p.implicit ? 'strash' : p.cmd)}</span>`
-            + `<span class="num">${p.after.ands}<span class="delta ${d < 0 ? 'good' : ''}"> ${p.before ? (d > 0 ? '+' : '') + d : ''}</span> / ${p.after.levels}<span class="delta ${dl < 0 ? 'good' : ''}"> ${p.before && dl ? (dl > 0 ? '+' : '') + dl : ''}</span></span>`;
-        li.title = `${p.cmd}: ${p.after.ands} ANDs, ${p.after.levels} levels, ${p.commits.length} changes, ${p.ms.toFixed(0)} ms`;
-        li.addEventListener('click', () => goPass(i));
-        ol.appendChild(li);
-    });
-    renderChart();
-}
-
-function renderChart() {
-    const box = $('#chart');
-    const ps = state.passes.filter(Boolean);
-    if (ps.length < 2) { box.innerHTML = ''; return; }
-    const W = 230, H = 110, L = 30, R = 28, T = 14, B = 18;
-    const ands = ps.map(p => p.after.ands), levs = ps.map(p => p.after.levels);
-    const aMin = Math.min(...ands), aMax = Math.max(...ands), lMin = Math.min(...levs), lMax = Math.max(...levs);
-    const x = (i) => L + (W - L - R) * (ps.length === 1 ? 0.5 : i / (ps.length - 1));
-    const ya = (v) => T + (H - T - B) * (aMax === aMin ? 0.5 : 1 - (v - aMin) / (aMax - aMin));
-    const yl = (v) => T + (H - T - B) * (lMax === lMin ? 0.5 : 1 - (v - lMin) / (lMax - lMin));
-    let s = `<svg viewBox="0 0 ${W} ${H}" role="img" aria-label="ANDs and levels after each pass">`;
-    s += `<text class="chart-axis" x="${L - 4}" y="${T + 3}" text-anchor="end">${aMax}</text><text class="chart-axis" x="${L - 4}" y="${H - B + 3}" text-anchor="end">${aMin}</text>`;
-    s += `<text class="chart-axis" x="${W - R + 4}" y="${T + 3}">${lMax}</text><text class="chart-axis" x="${W - R + 4}" y="${H - B + 3}">${lMin}</text>`;
-    s += `<polyline class="chart-line ands" points="${ands.map((v, i) => `${x(i)},${ya(v)}`).join(' ')}"/>`;
-    s += `<polyline class="chart-line levels" points="${levs.map((v, i) => `${x(i)},${yl(v)}`).join(' ')}"/>`;
-    ps.forEach((p, i) => {
-        s += `<circle class="chart-dot ${i === state.pass && state.level !== 'script' ? 'current' : ''}" data-pass="${i}" cx="${x(i)}" cy="${ya(p.after.ands)}" r="3.5" fill="#34495e"><title>${esc(p.cmd)}: ${p.after.ands} ANDs, ${p.after.levels} levels</title></circle>`;
-    });
-    s += `<text class="chart-key" x="${L}" y="${H - 3}" fill="#34495e">— ANDs</text><text class="chart-key" x="${L + 70}" y="${H - 3}" fill="#d35400">- - levels</text></svg>`;
-    box.innerHTML = s;
-    box.querySelectorAll('.chart-dot').forEach(d => d.addEventListener('click', () => goPass(Number(d.dataset.pass))));
-}
-
-// ---- navigation -------------------------------------------------------------
-
-function goScript() {
-    state.level = 'script';
-    state.visit = -1; state.cand = -1;
-    render();
-}
-
-async function goPass(i) {
-    if (!state.passes[i]) return;
-    state.level = 'pass';
-    state.pass = i;
-    state.visit = -1; state.cand = -1;
-    render();
-}
-
-async function goVisit(v) {
-    const p = state.passes[state.pass];
-    if (!p || v < 0 || v >= p.visits.node.length) return;
-    state.level = 'visit';
-    state.visit = v;
-    state.cand = -1;
-    await loadDetail();
-    render();
-}
-
-function goCand(k) {
-    if (!state.view || k < 0 || k >= state.view.candidates.length) return;
-    state.level = 'cand';
-    state.cand = k;
-    state.sub = state.view.defaultSub ? state.view.defaultSub(k) : 0;
-    render();
-}
-
-async function loadDetail() {
-    const key = `${state.pass}:${state.visit}`;
-    let D = detailCache.get(key);
-    if (!D) {
-        setStatus(`Replaying ${state.passes[state.pass].cmd} up to visit ${state.visit + 1}…`, 'busy');
-        try {
-            D = await call('probe', { pass: state.pass, visit: state.visit });
-            detailCache.set(key, D);
-            setStatus('');
-        } catch (e) {
-            setStatus(e.message, 'error');
-            D = null;
+const canvas = $('#view');
+let drag = null, lastMove = null;
+// two-finger pinch zoom on touch screens
+const touches = new Map();
+let pinch = null;
+canvas.addEventListener('pointerdown', (e) => {
+    if (e.pointerType === 'touch') {
+        touches.set(e.pointerId, { x: e.clientX, y: e.clientY });
+        if (touches.size === 2) {
+            const [a, b] = [...touches.values()];
+            pinch = { d: Math.hypot(a.x - b.x, a.y - b.y) };
+            drag = null;
+            return;
         }
     }
-    state.detail = D;
-    state.view = D ? buildView(state.passes[state.pass], D) : null;
-}
-
-function visitFilter(i) {
-    const p = state.passes[state.pass];
-    return !state.commitsOnly || p.visits.commit[i] >= 0;
-}
-
-async function step(dir) {
-    if (state.busy) return;
-    if (state.level === 'script' || state.level === 'pass') {
-        const n = state.passes.length;
-        const next = state.level === 'script' ? (dir > 0 ? 0 : n - 1) : state.pass + dir;
-        if (next >= 0 && next < n) goPass(next);
-        return;
-    }
-    if (state.level === 'visit') {
-        const p = state.passes[state.pass];
-        let v = state.visit + dir;
-        while (v >= 0 && v < p.visits.node.length && !visitFilter(v)) v += dir;
-        if (v >= 0 && v < p.visits.node.length) await goVisit(v);
-        return;
-    }
-    if (state.level === 'cand') {
-        const k = state.cand + dir;
-        if (k >= 0 && k < state.view.candidates.length) goCand(k);
-    }
-}
-
-async function zoomIn() {
-    if (state.level === 'script') { if (state.passes.length) goPass(Math.max(0, state.pass)); return; }
-    if (state.level === 'pass') {
-        const p = state.passes[state.pass];
-        let v = 0;
-        while (v < p.visits.node.length && !visitFilter(v)) v++;
-        if (v >= p.visits.node.length) v = 0;
-        if (p.visits.node.length) await goVisit(v);
-        return;
-    }
-    if (state.level === 'visit' && state.view && state.view.candidates.length) {
-        const best = state.view.candidates.findIndex(c => c.cls === 'best');
-        goCand(Math.max(0, best));
-    }
-}
-
-function zoomOut() {
-    if (state.level === 'cand') { state.level = 'visit'; state.cand = -1; render(); }
-    else if (state.level === 'visit') goPass(state.pass);
-    else if (state.level === 'pass') goScript();
-}
-
-async function goLevel(level) {
-    if (level === state.level) return;
-    const order = ['script', 'pass', 'visit', 'cand'];
-    while (order.indexOf(level) < order.indexOf(state.level)) zoomOut();
-    let guard = 0;
-    while (order.indexOf(level) > order.indexOf(state.level) && guard++ < 3) await zoomIn();
-}
-
-// Clicking a node jumps to that node's visit in the current pass. Only panes
-// whose node ids are the pass's own ids are navigable (`view.nav`).
-async function onGraphClick(n, view) {
-    if (state.pass < 0 || !n || n.t !== 'and' || !view.nav) return;
-    const p = state.passes[state.pass];
-    if (p.pass === 'strash') return;
-    const nodes = p.visits.node;
-    for (let i = 0; i < nodes.length; i++) {
-        if (nodes[i] === n.id) { await goVisit(i); return; }
-    }
-    setStatus(`n${n.id} was not visited by this pass (it was created during the pass, or is outside it).`);
-}
-
-// ---- rendering --------------------------------------------------------------
-
-function render() {
-    document.querySelectorAll('.seg button').forEach(b => b.setAttribute('aria-pressed', String(b.dataset.level === state.level)));
-    renderPassList();
-    renderCrumbs();
-    renderStepLabel();
-    if (!state.passes.length) { renderEmpty(); return; }
-    if (state.level === 'script') renderScriptLevel();
-    else if (state.level === 'pass') renderPassLevel();
-    else renderVisitLevel();
-    drawTimeline();
-    writeHash();
-}
-
-function renderEmpty() {
-    $('#inspector-body').innerHTML = `<div class="empty-state"><h2>Load a circuit</h2><p>Pick an example, generate one, or open your own AIGER / BLIF / BENCH file (you can also drop it on the page). The script runs in your browser; then zoom from the whole script down to single node decisions.</p></div>`;
-    paneA.clear(''); paneB.clear('');
-    $('#panes').classList.add('single');
-    setPaneHead('#pane-a', '', '');
-    $('#legend').innerHTML = '';
-    $('#timeline').hidden = true;
-}
-
-function renderCrumbs() {
-    const c = $('#crumbs');
-    const parts = [];
-    const name = state.circuit ? state.circuit.name : 'no circuit';
-    parts.push(state.level === 'script' ? `<span class="here">${esc(name)}</span>` : `<a data-go="script">${esc(name)}</a>`);
-    if (state.level !== 'script' && state.pass >= 0) {
-        const p = state.passes[state.pass];
-        const t = `pass ${state.pass}: ${esc(p.implicit ? 'strash' : p.cmd)}`;
-        parts.push(state.level === 'pass' ? `<span class="here">${t}</span>` : `<a data-go="pass">${t}</a>`);
-    }
-    if ((state.level === 'visit' || state.level === 'cand') && state.visit >= 0) {
-        const p = state.passes[state.pass];
-        const label = p.visits.labels && p.visits.labels[state.visit] ? esc(p.visits.labels[state.visit]) : `n${p.visits.node[state.visit]}`;
-        const t = `visit ${state.visit + 1}: ${label}`;
-        parts.push(state.level === 'visit' ? `<span class="here">${t}</span>` : `<a data-go="visit">${t}</a>`);
-    }
-    if (state.level === 'cand' && state.view) parts.push(`<span class="here">${esc(state.view.candidates[state.cand].label)}</span>`);
-    c.innerHTML = parts.join('<span class="sep">›</span>');
-    c.querySelectorAll('a[data-go]').forEach(a => a.addEventListener('click', () => goLevel(a.dataset.go)));
-}
-
-function renderStepLabel() {
-    const lab = $('#step-label');
-    if (!state.passes.length) { lab.textContent = ''; return; }
-    if (state.level === 'script') lab.textContent = `${state.passes.length} passes`;
-    else if (state.level === 'pass') lab.textContent = `pass ${state.pass} / ${state.passes.length - 1}`;
-    else if (state.level === 'visit') {
-        const p = state.passes[state.pass];
-        lab.textContent = `visit ${state.visit + 1} / ${p.visits.node.length}`;
-    } else lab.textContent = `step ${state.cand + 1} / ${state.view.candidates.length}`;
-}
-
-function setPaneHead(sel, title, note) {
-    $(`${sel} .pane-title`).textContent = title || '';
-    $(`${sel} .pane-note`).textContent = note || '';
-}
-
-function legend(keys) {
-    const names = { root: 'node being optimised', leaf: 'cut leaf / input', mffc: 'MFFC (freed if replaced)', cone: 'cone', new: 'new node', reuse: 'reused (already existed)', divisor: 'divisor', removed: 'removed by the pass', bad: 'rejected', focus: 'current step' };
-    $('#legend').innerHTML = keys.map(k => `<span class="key"><span class="sw ${k}"></span>${names[k]}</span>`).join('') + '<span class="key"><span class="sw edge-neg"></span>inverted edge</span><span class="key hint">scroll to zoom · drag to pan · double-click to fit</span>';
-}
-
-async function snapshot(pass, which) {
-    const key = `${pass}:${which}`;
-    if (!snapCache.has(key)) snapCache.set(key, call('snapshot', { pass, which }));
-    return snapCache.get(key);
-}
-
-async function renderScriptLevel() {
-    const ps = state.passes;
-    const first = ps[0].after, last = ps[ps.length - 1].after;
-    let h = `<h2>${esc(state.circuit.name)}</h2><p class="lede">${esc(state.circuit.kind)} · ${first.pis} inputs · ${first.pos} outputs${first.latches ? ` · ${first.latches} latches` : ''}</p>`;
-    h += `<div class="verdict good">${first.ands} → <b>${last.ands}</b> ANDs (${(100 * (first.ands - last.ands) / Math.max(1, first.ands)).toFixed(1)}% smaller), ${first.levels} → <b>${last.levels}</b> levels</div>`;
-    h += '<h3>Passes <span class="hint">(click one, or press ↓)</span></h3><table class="t"><thead><tr><th>#</th><th>command</th><th>ANDs</th><th>levels</th><th>changes</th><th>ms</th></tr></thead><tbody>';
-    ps.forEach((p, i) => {
-        const d = p.before ? p.after.ands - p.before.ands : null;
-        h += `<tr class="click" data-pass="${i}"><td>${i}</td><td>${esc(p.implicit ? 'strash' : p.cmd)}</td><td>${p.after.ands}${d ? ` (${d > 0 ? '+' : ''}${d})` : ''}</td><td>${p.after.levels}</td><td>${p.commits.length}</td><td>${p.ms.toFixed(0)}</td></tr>`;
-    });
-    h += '</tbody></table>';
-    h += '<h3>How to read this</h3><p class="hint">Each pass is a whole-AIG transformation. Zoom into a pass to see every node it visited and what it decided there; zoom into a node to see the candidates (cuts, factored forms, divisors, SAT calls) it weighed, with the AIG before and after.</p>';
-    $('#inspector-body').innerHTML = h;
-    $('#inspector-body').querySelectorAll('tr[data-pass]').forEach(tr => tr.addEventListener('click', () => goPass(Number(tr.dataset.pass))));
-    $('#panes').classList.add('single');
-    $('#timeline').hidden = true;
-    setPaneHead('#pane-a', 'Final AIG', `after pass ${ps.length - 1}`);
-    legend([]);
-    const sv = await snapshot(ps.length - 1, 'after');
-    if (state.level !== 'script') return;
-    paneA.nav = false;
-    drawSnapshot(paneA, sv, new Map());
-}
-
-function drawSnapshot(view, sv, hi) {
-    if (!sv) { view.clear('<p>—</p>'); return; }
-    if (sv.graph) {
-        view.draw(sv.graph);
-        view.highlight(hi);
-        return;
-    }
-    // too large to draw: show the level profile instead
-    const max = Math.max(...sv.profile, 1);
-    const step = Math.max(1, Math.ceil(sv.profile.length / 60));
-    let rows = '';
-    for (let l = 1; l < sv.profile.length; l += step) {
-        let c = 0;
-        for (let k = l; k < Math.min(sv.profile.length, l + step); k++) c += sv.profile[k];
-        rows += `<span class="mono hint">${step > 1 ? `${l}–${Math.min(sv.profile.length - 1, l + step - 1)}` : l}</span><div class="bar" style="width:${Math.max(1, 100 * c / (max * step))}%" title="level ${l}${step > 1 ? `–${l + step - 1}` : ''}: ${c} ANDs"></div><span class="mono hint">${c}</span>`;
-    }
-    view.clear(`<h3>${sv.stats.ands} ANDs, ${sv.stats.levels} levels: too large to draw whole</h3><p>Pick a node (timeline, the table, or ▶) to see the AIG around it. ANDs per level:</p><div class="bars">${rows}</div>`);
-}
-
-async function renderPassLevel() {
-    const p = state.passes[state.pass];
-    $('#inspector-body').innerHTML = passHTML(p);
-    $('#inspector-body').querySelectorAll('tr[data-visit]').forEach(tr => tr.addEventListener('click', () => goVisit(Number(tr.dataset.visit))));
-    $('#inspector-body').querySelectorAll('button[data-export]').forEach(b => b.addEventListener('click', () => exportPass(b.dataset.export)));
-    $('#timeline').hidden = false;
-    const single = !p.before;
-    $('#panes').classList.toggle('single', single);
-    legend(single ? [] : ['removed', 'new']);
-    setPaneHead('#pane-a', single ? 'AIG after strash' : 'Before', single ? '' : `${p.before.ands} ANDs`);
-    setPaneHead('#pane-b', 'After', `${p.after.ands} ANDs`);
-    const pass = state.pass;
-    const [before, after] = await Promise.all([single ? null : snapshot(pass, 'before'), snapshot(pass, 'after')]);
-    if (state.level !== 'pass' || state.pass !== pass) return;
-    const hiA = new Map(), hiB = new Map();
-    if (p.diff) {
-        for (const id of p.diff.removed) hiA.set(id, 'removed');
-        for (const id of p.diff.added) hiB.set(id, 'new');
-    }
-    paneA.nav = !single;
-    paneB.nav = false;
-    if (single) drawSnapshot(paneA, after, new Map());
-    else { drawSnapshot(paneA, before, hiA); drawSnapshot(paneB, after, hiB); }
-}
-
-function renderVisitLevel() {
-    const p = state.passes[state.pass];
-    const D = state.detail, V = state.view;
-    $('#timeline').hidden = false;
-    if (!D || !V) {
-        $('#inspector-body').innerHTML = '<p>No detail available for this visit.</p>';
-        return;
-    }
-    const k = state.level === 'cand' ? state.cand : -1;
-    const info = PASS_INFO[p.pass];
-    let h = `<h2>${esc(V.title)}</h2>`;
-    if (k < 0) {
-        h += V.overview();
-        h += `<p class="src">${esc(info.title)} · <a href="#" data-up>back to the pass</a></p>`;
-    } else {
-        const c = V.candidates[k];
-        h += `<p class="lede"><b>${esc(c.label)}</b>${c.sub ? ` — ${esc(c.sub)}` : ''}</p>`;
-        h += V.candHTML(k, state.sub);
-    }
-    const body = $('#inspector-body');
-    body.innerHTML = h;
-    body.querySelectorAll('[data-cand]').forEach(el => el.addEventListener('click', () => goCand(Number(el.dataset.cand))));
-    body.querySelectorAll('[data-sub]').forEach(el => el.addEventListener('click', () => { state.sub = Number(el.dataset.sub); render(); }));
-    body.querySelectorAll('[data-up]').forEach(el => el.addEventListener('click', (e) => { e.preventDefault(); goPass(state.pass); }));
-    const panes = V.panes(k, state.sub);
-    const a = panes.a, b = panes.b;
-    $('#panes').classList.toggle('single', !b || !a);
-    const inPlace = ['rewrite', 'refactor', 'resub'].includes(p.pass);
-    const first = a || b;
-    paneA.nav = !!a;
-    paneB.nav = inPlace && !!b && !(b.win && b.win.dec);
-    drawPane(paneA, '#pane-a', first);
-    if (a && b) drawPane(paneB, '#pane-b', b);
-    legend(V.legend || []);
-}
-
-function drawPane(view, sel, spec) {
-    if (!spec || !spec.win) { setPaneHead(sel, spec ? spec.title : '', ''); view.clear('<p>Nothing to show here.</p>'); return; }
-    setPaneHead(sel, spec.title, spec.note);
-    view.draw(spec.win, spec.label ? { label: (n) => spec.label(n) || (n.t === 'and' ? String(n.id) : (n.name || String(n.id))) } : {});
-    const hi = spec.hi || new Map();
-    view.highlight(hi);
-    // whole-AIG windows (small designs): zoom onto what is highlighted
-    if (spec.focus) view.focusOn(spec.focus);
-    else if (spec.win.full && hi.size) view.focusOn([...hi.keys()]);
-}
-
-// ---- timeline ---------------------------------------------------------------
-
-const COLORS = { commit: '#27ae60', reject: '#aab4be', skip: '#dfe4e8', current: '#d35400' };
-
-function drawTimeline() {
-    const cv = $('#timeline-canvas');
-    if ($('#timeline').hidden || state.pass < 0) return;
-    const p = state.passes[state.pass];
-    const n = p.visits.node.length;
-    const dpr = window.devicePixelRatio || 1;
-    const W = cv.clientWidth || 600, H = 34;
-    cv.width = W * dpr; cv.height = H * dpr;
-    const ctx = cv.getContext('2d');
-    ctx.scale(dpr, dpr);
-    ctx.clearRect(0, 0, W, H);
-    if (!n) return;
-    const cols = Math.min(W, n);
-    const per = n / cols;
-    const colW = W / cols;
-    for (let c = 0; c < cols; c++) {
-        const a = Math.floor(c * per), b = Math.max(a + 1, Math.floor((c + 1) * per));
-        let commit = false, skip = true, maxGain = 0;
-        for (let i = a; i < b; i++) {
-            if (p.visits.commit[i] >= 0) { commit = true; maxGain = Math.max(maxGain, p.visits.gain[i]); }
-            if (!/^skip/.test(p.visits.outcomes[p.visits.out[i]])) skip = false;
-        }
-        ctx.fillStyle = commit ? COLORS.commit : skip ? COLORS.skip : COLORS.reject;
-        const h = commit ? Math.min(H - 6, 12 + 5 * maxGain) : 8;
-        ctx.fillRect(c * colW, H - h, Math.max(1, colW - (colW > 3 ? 1 : 0)), h);
-    }
-    if (state.visit >= 0 && state.level !== 'pass') {
-        const x = (state.visit + 0.5) / n * W;
-        ctx.fillStyle = COLORS.current;
-        ctx.fillRect(x - 1, 0, 2, H);
-        ctx.beginPath(); ctx.moveTo(x - 5, 0); ctx.lineTo(x + 5, 0); ctx.lineTo(x, 6); ctx.fill();
-    }
-    const commits = p.commits.length;
-    $('#timeline-info').textContent = `${n} visits · ${commits} changed · green bars = committed (taller = bigger gain)`;
-}
-
-$('#timeline-canvas').addEventListener('click', (e) => {
-    const p = state.passes[state.pass];
-    if (!p) return;
-    const r = e.currentTarget.getBoundingClientRect();
-    const n = p.visits.node.length;
-    let v = Math.min(n - 1, Math.max(0, Math.floor((e.clientX - r.left) / r.width * n)));
-    // snap to a nearby commit when filtering
-    if (state.commitsOnly && p.visits.commit[v] < 0) {
-        const span = Math.max(2, Math.ceil(n / r.width * 3));
-        for (let d = 1; d <= span; d++) {
-            if (v + d < n && p.visits.commit[v + d] >= 0) { v += d; break; }
-            if (v - d >= 0 && p.visits.commit[v - d] >= 0) { v -= d; break; }
-        }
-    }
-    goVisit(v);
+    sfx.unlock();
+    drag = { x: e.clientX, y: e.clientY, moved: false, t: performance.now() };
+    renderer.dragging = true;
+    renderer.cam.vx = renderer.cam.vy = 0;
+    canvas.setPointerCapture(e.pointerId);
 });
-$('#timeline-canvas').addEventListener('mousemove', (e) => {
-    const p = state.passes[state.pass];
-    if (!p) return;
-    const r = e.currentTarget.getBoundingClientRect();
-    const n = p.visits.node.length;
-    const v = Math.min(n - 1, Math.max(0, Math.floor((e.clientX - r.left) / r.width * n)));
-    const label = p.visits.labels && p.visits.labels[v] ? p.visits.labels[v] : `n${p.visits.node[v]}`;
-    e.currentTarget.title = `visit ${v + 1}: ${label} — ${p.visits.outcomes[p.visits.out[v]]}${p.visits.gain[v] ? ` (gain ${p.visits.gain[v]})` : ''}`;
-});
-window.addEventListener('resize', () => drawTimeline());
-
-// ---- export -------------------------------------------------------------------
-
-async function exportPass(format) {
-    const r = await call('export', { pass: state.pass, format });
-    const blob = new Blob([r.data], { type: r.mime });
-    const a = document.createElement('a');
-    a.href = URL.createObjectURL(blob);
-    a.download = r.name;
-    a.click();
-    setTimeout(() => URL.revokeObjectURL(a.href), 5000);
-}
-
-// ---- URL state ----------------------------------------------------------------
-
-let pendingHash = null;
-function writeHash() {
-    const sel = $('#circuit-select').value;
-    if (!sel || sel === 'file') return;
-    const q = new URLSearchParams();
-    q.set('c', sel);
-    if (sel.startsWith('gen:')) $('#gen-params').querySelectorAll('input').forEach(i => q.set(`p.${i.dataset.param}`, i.value));
-    q.set('s', $('#script-input').value.trim());
-    if (state.level !== 'script' && state.pass >= 0) q.set('pass', state.pass);
-    if ((state.level === 'visit' || state.level === 'cand') && state.visit >= 0) q.set('visit', state.visit);
-    if (state.level === 'cand' && state.cand >= 0) q.set('cand', state.cand);
-    history.replaceState(null, '', '#' + q.toString());
-}
-
-function readHash() {
-    const q = new URLSearchParams(location.hash.slice(1));
-    if (!q.get('c')) return false;
-    const it = findItem(q.get('c'));
-    if (!it) return false;
-    $('#circuit-select').value = it.id;
-    if (q.get('s')) $('#script-input').value = q.get('s');
-    if (it.gen) {
-        genParams(it.gen);
-        $('#gen-params').dataset.kind = it.gen;
-        $('#gen-params').querySelectorAll('input').forEach(i => { const v = q.get(`p.${i.dataset.param}`); if (v) i.value = v; });
+canvas.addEventListener('pointermove', (e) => {
+    const r = canvas.getBoundingClientRect();
+    const sx = e.clientX - r.left, sy = e.clientY - r.top;
+    if (touches.has(e.pointerId)) touches.set(e.pointerId, { x: e.clientX, y: e.clientY });
+    if (pinch && touches.size === 2) {
+        const [a, b] = [...touches.values()];
+        const d = Math.hypot(a.x - b.x, a.y - b.y);
+        renderer.zoomAt((a.x + b.x) / 2 - r.left, (a.y + b.y) / 2 - r.top, d / pinch.d);
+        const c = renderer.cam; c.x = c.tx; c.y = c.ty; c.z = c.tz;
+        pinch.d = d;
+        return;
     }
-    pendingHash = {
-        pass: q.has('pass') ? Number(q.get('pass')) : undefined,
-        visit: q.has('visit') ? Number(q.get('visit')) : undefined,
-        cand: q.has('cand') ? Number(q.get('cand')) : undefined,
-    };
-    return true;
+    if (drag) {
+        const dx = e.clientX - drag.x, dy = e.clientY - drag.y;
+        if (Math.abs(dx) + Math.abs(dy) > 3) drag.moved = true;
+        if (drag.moved) {
+            renderer.userTouched = performance.now();
+            const c = renderer.cam;
+            c.tx -= dx / c.z; c.ty -= dy / c.z; c.x = c.tx; c.y = c.ty;
+            const t = performance.now(), dt = Math.max(1, t - drag.t);
+            c.vx = dx / dt * 1000; c.vy = dy / dt * 1000;
+            drag.x = e.clientX; drag.y = e.clientY; drag.t = t;
+            canvas.classList.add('grabbing');
+        }
+        return;
+    }
+    lastMove = { sx, sy, cx: e.clientX, cy: e.clientY };
+    const id = renderer.pick(sx, sy);
+    if (id !== renderer.hover) {
+        renderer.hover = id;
+        updateCone();
+    }
+    showTip(id, e.clientX, e.clientY);
+});
+const endTouch = (e) => { touches.delete(e.pointerId); if (touches.size < 2) pinch = null; };
+canvas.addEventListener('pointercancel', (e) => { endTouch(e); drag = null; renderer.dragging = false; });
+canvas.addEventListener('pointerup', (e) => {
+    const wasPinch = !!pinch;
+    endTouch(e);
+    if (wasPinch) { drag = null; renderer.dragging = false; return; }
+    canvas.classList.remove('grabbing');
+    renderer.dragging = false;
+    if (drag && !drag.moved) {
+        const r = canvas.getBoundingClientRect();
+        const id = renderer.pick(e.clientX - r.left, e.clientY - r.top);
+        const n = id !== null ? scene.g.nodes.get(id) : null;
+        if (n && n.t === 'and') { S.target = S.target === id ? null : id; sfx.key(); }
+        else S.target = null;
+        renderer.cam.vx = renderer.cam.vy = 0;
+        updateCone();
+        refreshTarget();
+    }
+    if (drag && performance.now() - drag.t > 60) { renderer.cam.vx = 0; renderer.cam.vy = 0; }
+    drag = null;
+});
+canvas.addEventListener('pointerleave', () => { renderer.hover = null; updateCone(); $('#tip').hidden = true; });
+canvas.addEventListener('dblclick', (e) => {
+    const r = canvas.getBoundingClientRect();
+    const id = renderer.pick(e.clientX - r.left, e.clientY - r.top);
+    if (id !== null) { const v = scene.vis.get(id); renderer.focusOn(v.tx, v.ty, Math.max(renderer.cam.tz, 1.8)); }
+    else renderer.fit();
+});
+canvas.addEventListener('wheel', (e) => {
+    e.preventDefault();
+    const r = canvas.getBoundingClientRect();
+    renderer.zoomAt(e.clientX - r.left, e.clientY - r.top, Math.exp(-e.deltaY * (e.ctrlKey ? 0.01 : 0.0018)));
+}, { passive: false });
+
+function updateCone() {
+    const id = renderer.hover ?? S.target;
+    renderer.cone = id !== null && id !== undefined && scene.g.nodes.has(id) ? scene.cones(id) : null;
 }
 
-// ---- wiring -------------------------------------------------------------------
+function showTip(id, cx, cy) {
+    const tip = $('#tip');
+    if (id === null || id === undefined) { tip.hidden = true; return; }
+    const n = scene.g.nodes.get(id);
+    if (!n) { tip.hidden = true; return; }
+    const fo = (scene.fanouts().get(id) || []).length;
+    const nm = (l) => { const m = scene.g.nodes.get(l >> 1); return (l & 1 ? '¬' : '') + (m && m.t === 'pi' ? m.name : `n${l >> 1}`); };
+    tip.innerHTML = n.t === 'pi'
+        ? `<b>${esc(n.name)}</b><span>input · ${fo} fanout${fo === 1 ? '' : 's'}</span>`
+        : `<b>n${id} = ${esc(nm(n.f0))} · ${esc(nm(n.f1))}</b><span>level ${scene.level.get(id)} · ${fo} fanout${fo === 1 ? '' : 's'} · click to target</span>`;
+    tip.hidden = false;
+    tip.style.left = `${cx + 14}px`; tip.style.top = `${cy + 14}px`;
+}
 
-fillSelectors();
-$('#circuit-select').addEventListener('change', () => loadSelected());
-$('#run-button').addEventListener('click', () => runScript());
-$('#script-input').addEventListener('keydown', (e) => { if (e.key === 'Enter') runScript(); });
-$('#preset-select').addEventListener('change', (e) => { if (e.target.value) { $('#script-input').value = e.target.value; e.target.value = ''; runScript(); } });
+function pressKey(k, shift) {
+    const def = KEYMAP[k];
+    if (!def) return;
+    const cap = $(`#key-${k}`);
+    if (cap) { cap.classList.add('pressed'); setTimeout(() => cap.classList.remove('pressed'), 140); }
+    sfx.key();
+    enqueue([def.text(shift)]);
+}
+
+document.addEventListener('keydown', (e) => {
+    if (e.target.matches('input, textarea, select')) {
+        if (e.key === 'Escape') e.target.blur();
+        return;
+    }
+    if (!$('#menu').hidden) { if (e.key === 'Escape') closeMenu(); return; }
+    const k = e.key.toLowerCase();
+    if (e.key === 'Shift') { document.body.classList.add('shift'); return; }
+    if ((e.ctrlKey || e.metaKey) && k === 'z') { e.preventDefault(); e.shiftKey ? redoPass() : undoPass(); return; }
+    if ((e.ctrlKey || e.metaKey) && k === 'y') { e.preventDefault(); redoPass(); return; }
+    if (e.ctrlKey || e.metaKey || e.altKey) return;
+    if (KEYMAP[k]) { pressKey(k, e.shiftKey); return; }
+    switch (e.key) {
+        case ' ': e.preventDefault(); S.playing ? pause() : play(); break;
+        case 'ArrowRight': e.preventDefault(); pause(); if (e.shiftKey) nextPass(); else seekTo(S.pos + 1); break;
+        case 'ArrowLeft': e.preventDefault(); pause(); if (e.shiftKey) prevPass(); else { seekTo(S.pos - 1); sfx.back(); } break;
+        case 'Home': pause(); seekTo(0); break;
+        case 'End': pause(); seekTo(total()); break;
+        case 'Backspace': e.preventDefault(); undoPass(); break;
+        case '-': case '_': S.speed = Math.max(0, S.speed - 1); refreshTransport(); break;
+        case '=': case '+': S.speed = Math.min(SPEEDS.length - 1, S.speed + 1); refreshTransport(); break;
+        case '1': enqueue(PRESETS.resyn.split(';').map(s => s.trim()), { local: false }); break;
+        case '2': enqueue(PRESETS.resyn2.split(';').map(s => s.trim()), { local: false }); break;
+        case '3': enqueue(PRESETS.resyn2rs.split(';').map(s => s.trim()), { local: false }); break;
+        case 'Escape': S.target = null; renderer.hl = new Map(); S.cand = -1; updateCone(); refreshTarget(); toggleHelp(false); break;
+        case '0': case '.': renderer.fit(); break;
+        default:
+            if (k === 'k') { S.resubK = { 6: 8, 8: 10, 10: 12, 12: 6 }[S.resubK]; refreshTransport(); toast(`resub cut size K = ${S.resubK}`); }
+            else if (k === 'l') { scene.layout({ full: true }); }
+            else if (k === 'p') { renderer.showCritical = !renderer.showCritical; refreshTransport(); toast(renderer.showCritical ? 'critical path on' : 'critical path off'); }
+            else if (k === 'c') { S.follow = !S.follow; refreshTransport(); toast(S.follow ? 'camera follows the action' : 'camera free'); }
+            else if (k === 'i') toggleInspector();
+            else if (k === 'm') { sfx.toggle(); refreshTransport(); toast(sfx.muted ? 'sound off' : 'sound on'); }
+            else if (k === 'o') openMenu();
+            else if (k === '?' || e.key === '?') toggleHelp();
+            else if (k === '/' || k === ':') { e.preventDefault(); $('#cmd').focus(); }
+    }
+});
+document.addEventListener('keyup', (e) => { if (e.key === 'Shift') document.body.classList.remove('shift'); });
+
+function undoPass() {
+    pause();
+    seekTo(startOf(where(S.pos).pass));
+    sfx.back();
+}
+function redoPass() { pause(); const st = stepAt(S.pos); if (st) seekTo(endOf(st.i)); }
+function prevPass() { undoPass(); }
+function nextPass() { redoPass(); }
+
+// buttons
+document.querySelectorAll('.keycap[data-key]').forEach(b => b.addEventListener('click', (e) => pressKey(b.dataset.key, e.shiftKey)));
+document.querySelectorAll('[data-macro]').forEach(b => b.addEventListener('click', () => { sfx.key(); enqueue(PRESETS[b.dataset.macro].split(';').map(s => s.trim()), { local: false }); }));
+$('#btn-play').addEventListener('click', () => { sfx.unlock(); S.playing ? pause() : play(); });
+$('#btn-prev').addEventListener('click', () => { pause(); seekTo(S.pos - 1); });
+$('#btn-next').addEventListener('click', () => { pause(); seekTo(S.pos + 1); });
+$('#btn-start').addEventListener('click', () => { pause(); seekTo(0); });
+$('#btn-end').addEventListener('click', () => { pause(); seekTo(total()); });
+$('#speed-down').addEventListener('click', () => { S.speed = Math.max(0, S.speed - 1); refreshTransport(); });
+$('#speed-up').addEventListener('click', () => { S.speed = Math.min(SPEEDS.length - 1, S.speed + 1); refreshTransport(); });
+$('#circuit-btn').addEventListener('click', openMenu);
+$('#menu-close').addEventListener('click', closeMenu);
+$('#help-close').addEventListener('click', () => toggleHelp(false));
+document.querySelectorAll('[data-toggle]').forEach(b => b.addEventListener('click', () => {
+    const k = b.dataset.toggle;
+    if (k === 'follow') S.follow = !S.follow;
+    else if (k === 'critical') renderer.showCritical = !renderer.showCritical;
+    else if (k === 'sound') sfx.toggle();
+    else if (k === 'inspector') { toggleInspector(); return; }
+    else if (k === 'help') { toggleHelp(); return; }
+    else if (k === 'fit') { renderer.fit(); return; }
+    refreshTransport();
+}));
+$('#cmd').addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') { runConsole(e.target.value); e.target.value = ''; }
+});
 $('#file-input').addEventListener('change', async (e) => {
     const f = e.target.files[0];
-    if (!f) return;
-    $('#circuit-select').value = 'file';
-    $('#gen-params').hidden = true;
-    await loadData(f.name, new Uint8Array(await f.arrayBuffer()));
+    if (f) loadCircuit(f.name, new Uint8Array(await f.arrayBuffer()));
     e.target.value = '';
 });
 document.addEventListener('dragover', (e) => { e.preventDefault(); document.body.classList.add('dragover'); });
@@ -682,23 +863,48 @@ document.addEventListener('drop', async (e) => {
     e.preventDefault();
     document.body.classList.remove('dragover');
     const f = e.dataTransfer.files[0];
-    if (!f) return;
-    $('#circuit-select').value = 'file';
-    $('#gen-params').hidden = true;
-    await loadData(f.name, new Uint8Array(await f.arrayBuffer()));
+    if (f) loadCircuit(f.name, new Uint8Array(await f.arrayBuffer()));
 });
-document.querySelectorAll('.seg button').forEach(b => b.addEventListener('click', () => goLevel(b.dataset.level)));
-$('#step-prev').addEventListener('click', () => step(-1));
-$('#step-next').addEventListener('click', () => step(1));
-$('#commits-only').addEventListener('change', (e) => { state.commitsOnly = e.target.checked; });
-document.addEventListener('keydown', (e) => {
-    if (['INPUT', 'SELECT', 'TEXTAREA'].includes(e.target.tagName)) return;
-    if (e.key === 'ArrowRight') { e.preventDefault(); step(1); }
-    else if (e.key === 'ArrowLeft') { e.preventDefault(); step(-1); }
-    else if (e.key === 'ArrowUp' || e.key === 'Escape') { e.preventDefault(); zoomOut(); }
-    else if (e.key === 'ArrowDown' || e.key === 'Enter') { e.preventDefault(); zoomIn(); }
-});
+window.addEventListener('resize', () => { renderer.resize(); timeline.layoutCache = null; timeline.draw(); renderSpark(); });
 
-renderEmpty();
-if (readHash()) loadSelected();
-else { $('#circuit-select').value = 'epfl:ctrl'; loadSelected(); }
+// ---- main loop ----------------------------------------------------------------------------------
+
+let lastT = performance.now();
+function frame(t) {
+    const dt = Math.min(0.05, (t - lastT) / 1000);
+    lastT = t;
+    tickPlayback(t);
+    scene.step(dt);
+    renderer.stepCamera(dt);
+    renderer.draw(t);
+    refreshStats();
+    requestAnimationFrame(frame);
+}
+
+// handle for automated tests and the curious
+window.__lab = { S, scene, renderer, seekTo, total };
+
+buildMenu();
+refreshTransport();
+requestAnimationFrame(frame);
+
+// start: a circuit from the URL (#c=epfl/ctrl or #c=gen/adder-8), else the menu
+(async () => {
+    const h = new URLSearchParams(location.hash.slice(1));
+    const c = h.get('c');
+    if (c) {
+        const m = /^gen\/(\w+)-(\d+)$/.exec(c);
+        if (m && GENERATORS[m[1]]) {
+            const pk = Object.keys(GENERATORS[m[1]].params)[0];
+            const g = generate(m[1], { [pk]: Number(m[2]) });
+            await loadCircuit(g.name, new TextEncoder().encode(g.text), c.slice(4));
+        } else {
+            const url = c.startsWith('epfl/') ? `explorer/examples/${c}.aig` : `explorer/examples/${c}`;
+            const r = await fetch(url, { cache: 'no-cache' });
+            if (r.ok) await loadCircuit(url.split('/').pop(), new Uint8Array(await r.arrayBuffer()), c.replace(/^epfl\//, ''));
+        }
+        const s = h.get('s');
+        if (s && S.circuit) runConsole(s);
+    }
+    if (!S.circuit) openMenu();
+})();
