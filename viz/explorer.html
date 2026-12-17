@@ -1,0 +1,118 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <meta http-equiv="cache-control" content="no-cache">
+    <title>ABC Lab</title>
+    <link rel="preconnect" href="https://fonts.googleapis.com">
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+    <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;600;700&display=swap">
+    <link rel="stylesheet" href="explorer/css/lab.css">
+</head>
+<body>
+<div id="app">
+    <header id="hud">
+        <div class="brand" title="ABC Lab">ABC<span>LAB</span></div>
+        <button id="circuit-btn" class="chip" title="Circuits (O)"><span id="circuit-name">no circuit</span> <span class="caret">▾</span></button>
+        <div class="stats">
+            <div class="stat" id="stat-ands"><label>ANDs</label><b>—</b></div>
+            <div class="stat" id="stat-lev"><label>Levels</label><b>—</b></div>
+            <div class="stat" id="stat-saved"><label>Saved</label><b>—</b></div>
+            <canvas id="spark" title="ANDs after each step of the history"></canvas>
+        </div>
+        <div id="status" role="status" aria-live="polite"></div>
+        <div class="toggles">
+            <button data-toggle="follow" title="Camera follows the action (C)">⌖</button>
+            <button data-toggle="critical" title="Critical path (P)">⚡</button>
+            <button data-toggle="fit" title="Fit view (0)">⤢</button>
+            <button data-toggle="inspector" title="Inspector: why did it do that? (I)">ⓘ</button>
+            <button data-toggle="help" title="Keys (?)">?</button>
+        </div>
+    </header>
+
+    <nav id="dock" aria-label="Passes">
+        <button class="keycap" id="key-b" data-key="b" title="balance — rebuild AND trees for depth"><span class="cap">B</span><span class="sub">balance</span></button>
+        <button class="keycap" id="key-w" data-key="w" title="rewrite — 4-input cuts against the NPN library (Shift: rwz)"><span class="cap">W</span><span class="sub">rewrite</span><span class="alt">rwz</span></button>
+        <button class="keycap" id="key-f" data-key="f" title="refactor — collapse a cone, re-factor its SOP (Shift: rfz)"><span class="cap">F</span><span class="sub">refactor</span><span class="alt">rfz</span></button>
+        <button class="keycap" id="key-r" data-key="r" title="resub — re-express a node with existing divisors (K cycles cut size, Shift: zero-cost)"><span class="cap">R</span><span class="sub">resub K8</span><span class="alt">rsz</span></button>
+        <button class="keycap" id="key-g" data-key="g" title="fraig — merge functionally equivalent nodes (SAT)"><span class="cap">G</span><span class="sub">fraig</span></button>
+        <div class="dock-sep"></div>
+        <button class="keycap macro" data-macro="resyn" title="b; rw; rwz; b; rwz; b"><span class="cap">1</span><span class="sub">resyn</span></button>
+        <button class="keycap macro" data-macro="resyn2" title="b; rw; rf; b; rw; rwz; b; rfz; rwz; b"><span class="cap">2</span><span class="sub">resyn2</span></button>
+        <button class="keycap macro" data-macro="resyn2rs" title="resyn2 interleaved with resub"><span class="cap">3</span><span class="sub">resyn2rs</span></button>
+        <div class="dock-hint">Shift = zero-cost<br>click a node to target it</div>
+    </nav>
+
+    <main id="stage">
+        <canvas id="view" aria-label="The circuit as an And-Inverter Graph"></canvas>
+        <div id="target" hidden></div>
+        <div id="tip" hidden></div>
+        <div id="toast"></div>
+        <div class="legend">
+            <span><i style="--c:#ff9f43"></i>node</span><span><i style="--c:#43c6ff"></i>cut leaf / fanin cone</span>
+            <span><i style="--c:#ff5d73"></i>freed</span><span><i style="--c:#4ee59a"></i>new</span><span><i style="--c:#ff6fd8"></i>fanout cone</span>
+            <span class="dash">inverted</span>
+        </div>
+    </main>
+
+    <aside id="inspector" aria-label="Inspector">
+        <div id="insp-body"></div>
+        <div id="insp-graph-wrap"><div id="insp-graph-title"></div><div id="insp-graph" hidden></div></div>
+    </aside>
+
+    <footer id="transport">
+        <div class="buttons">
+            <button id="btn-start" title="Start (Home)"><svg viewBox="0 0 16 16"><rect x="2" y="3" width="2" height="10"/><path d="M14 3v10L5 8z"/></svg></button>
+            <button id="btn-prev" title="Step back (←)"><svg viewBox="0 0 16 16"><path d="M11 3v10L3 8z"/><rect x="12" y="3" width="2" height="10"/></svg></button>
+            <button id="btn-play" class="big" title="Play / pause (Space)">▶</button>
+            <button id="btn-next" title="Step (→)"><svg viewBox="0 0 16 16"><rect x="2" y="3" width="2" height="10"/><path d="M5 3v10l8-5z"/></svg></button>
+            <button id="btn-end" title="End (End)"><svg viewBox="0 0 16 16"><path d="M2 3v10l9-5z"/><rect x="12" y="3" width="2" height="10"/></svg></button>
+            <span class="speed"><button id="speed-down" title="Slower (−)">−</button><b id="speed">1×</b><button id="speed-up" title="Faster (=)">+</button></span>
+            <span id="pos" class="mono"></span>
+        </div>
+        <div class="track"><canvas id="timeline" aria-label="History"></canvas><div id="tl-tip" hidden></div></div>
+        <div class="console">
+            <div id="log"></div>
+            <label class="prompt-line"><span>abc&gt;</span><input id="cmd" spellcheck="false" autocomplete="off" placeholder="type a script: rw; rf; b   (/ to focus)"></label>
+        </div>
+    </footer>
+</div>
+
+<div id="menu" class="overlay" hidden>
+    <div class="panel">
+        <div class="menu-head">
+            <div class="brand big">ABC<span>LAB</span></div>
+            <p>Load a circuit, then hit passes and watch it change. <b>W</b> rewrite · <b>F</b> refactor · <b>R</b> resub · <b>B</b> balance · <b>G</b> fraig · <b>2</b> resyn2.</p>
+            <label class="file-drop">drop or <u>open</u> an AIGER / BLIF / BENCH file<input type="file" id="file-input" accept=".aig,.aag,.blif,.bench,.txt"></label>
+            <button id="menu-close" class="x" title="Close (Esc)">✕</button>
+        </div>
+        <div id="menu-cards"></div>
+        <p class="fine">Runs in your browser. The passes reproduce ABC's own decisions; <a href="index.html">step-by-step walkthroughs</a> · <a href="https://github.com/cyberseihis/abc-synthesis-notes/blob/main/viz/explorer/README.md">how it works</a></p>
+    </div>
+</div>
+
+<div id="help" class="overlay" hidden>
+    <div class="panel narrow">
+        <button id="help-close" class="x">✕</button>
+        <h2>Controls</h2>
+        <div class="keys">
+            <kbd>B</kbd><span>balance</span><kbd>W</kbd><span>rewrite <small>(Shift: rwz)</small></span>
+            <kbd>F</kbd><span>refactor <small>(Shift: rfz)</small></span><kbd>R</kbd><span>resub <small>(Shift: rsz)</small></span>
+            <kbd>K</kbd><span>resub cut size</span><kbd>G</kbd><span>fraig</span>
+            <kbd>1 2 3</kbd><span>resyn · resyn2 · resyn2rs</span><kbd>click</kbd><span>target one node (W F R act on it alone)</span>
+            <kbd>Space</kbd><span>play / pause</span><kbd>← →</kbd><span>step one change</span>
+            <kbd>⇧← ⇧→</kbd><span>previous / next pass</span><kbd>− =</kbd><span>speed</span>
+            <kbd>⌫ / Ctrl Z</kbd><span>back a pass (new passes branch from there)</span><kbd>Ctrl ⇧ Z</kbd><span>forward a pass</span>
+            <kbd>I</kbd><span>inspector: why</span><kbd>P</kbd><span>critical path</span>
+            <kbd>C</kbd><span>follow camera</span><kbd>0</kbd><span>fit view</span>
+            <kbd>L</kbd><span>re-layout</span><kbd>?</kbd><span>this help</span>
+            <kbd>O</kbd><span>circuits</span><kbd>/</kbd><span>console</span>
+            <kbd>drag · wheel</kbd><span>pan · zoom</span><kbd>dbl-click</kbd><span>zoom to node</span>
+        </div>
+    </div>
+</div>
+
+<script type="module" src="explorer/ui/app.js"></script>
+</body>
+</html>
