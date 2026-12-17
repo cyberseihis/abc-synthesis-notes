@@ -10,7 +10,6 @@ import { Scene } from './scene.js';
 import { Renderer } from './render.js';
 import { Timeline, PASS_COLORS } from './timeline.js';
 import { GraphState, invertRemap } from './graphstate.js';
-import { sfx } from './audio.js';
 import { PASS_INFO, passHTML, buildView, esc } from './inspect.js';
 import { GraphView, decGraphWindow } from './graph.js';
 import { GENERATORS, generate } from '../engine/generators.js';
@@ -250,7 +249,6 @@ function tickPlayback(t) {
         const root = r.commit.newLit >> 1;
         const at = scene.g.nodes.has(root) ? root : r.commit.node;
         if (rate <= 45 || S.streak % 4 === 0) scene.float(at, r.commit.gain > 0 ? `−${r.commit.gain}` : '±0', r.commit.gain > 0 ? '#4ee59a' : '#8fa1b5');
-        if (r.commit.gain > 0) sfx.commit(r.commit.gain, S.streak); else sfx.zero();
         const v = scene.vis.get(at);
         if (v && S.follow && rate <= 20) renderer.follow(v.tx, v.ty);
     }
@@ -261,7 +259,6 @@ function tickPlayback(t) {
 function afterPass(i) {
     const rec = S.hist[i].rec;
     const d = rec.before ? rec.after.ands - rec.before.ands : 0;
-    sfx.passDone(d);
     S.streak = 0;
     // tidy the drawing once a pass is complete
     scene.layout({ full: true, keepDx: true });
@@ -280,7 +277,6 @@ const KEYMAP = {
 };
 
 function enqueue(texts, { local = true } = {}) {
-    sfx.unlock();
     for (const t of texts) S.queue.push({ text: t, only: local && S.target !== null && !/^(b|balance|fraig|strash)\b/.test(t) ? [S.target] : null });
     timeline.set(timelinePasses(), where(S.pos), S.queue.map(q => q.text));
     // while playing, the queue runs when playback reaches the end
@@ -323,7 +319,6 @@ async function runNext() {
         if (q.only && !rec.commits.length) {
             const o = rec.visits.outcomes[rec.visits.out[0]] || 'not visited';
             toast(`n${q.only[0]}: ${rec.cmd} found nothing (${o}). Press I to see why.`, 'warn');
-            sfx.nothing();
         }
         setStatus('');
         S.busy = false;
@@ -395,7 +390,6 @@ function buildMenu() {
             b.className = 'card';
             b.innerHTML = `<span class="card-title">${esc(it.title)}</span><span class="card-desc">${esc(it.desc)}</span><span class="card-meta">${it.ands} ANDs</span>`;
             b.addEventListener('click', async () => {
-                sfx.unlock(); sfx.key();
                 const r = await fetch(it.url, { cache: 'no-cache' });
                 if (!r.ok) { toast(`could not fetch ${it.url}`, 'bad'); return; }
                 loadCircuit(it.url.split('/').pop(), new Uint8Array(await r.arrayBuffer()), it.title);
@@ -414,7 +408,6 @@ function buildMenu() {
         const inp = card.querySelector('input'), out = card.querySelector('output');
         inp.addEventListener('input', () => { out.textContent = inp.value; });
         card.querySelector('.go').addEventListener('click', () => {
-            sfx.unlock(); sfx.key();
             const g = generate(k, { [pk]: Number(inp.value) });
             loadCircuit(g.name, new TextEncoder().encode(g.text), `${k}-${inp.value}`);
         });
@@ -476,7 +469,7 @@ function refreshTransport() {
     $('#pos').textContent = w ? `${w.pass === 0 ? 'load' : S.hist[w.pass].rec.cmd} ${w.k}/${S.hist[w.pass].n}` : '';
     document.querySelectorAll('[data-toggle]').forEach(b => {
         const k = b.dataset.toggle;
-        const on = k === 'follow' ? S.follow : k === 'critical' ? renderer.showCritical : k === 'sound' ? !sfx.muted : k === 'inspector' ? S.inspector : false;
+        const on = k === 'follow' ? S.follow : k === 'critical' ? renderer.showCritical : k === 'inspector' ? S.inspector : false;
         b.classList.toggle('on', on);
     });
     $('#key-r .sub').textContent = `resub K${S.resubK}`;
@@ -662,20 +655,7 @@ function toggleHelp(on = $('#help').hidden) { $('#help').hidden = !on; }
 
 const canvas = $('#view');
 let drag = null, lastMove = null;
-// two-finger pinch zoom on touch screens
-const touches = new Map();
-let pinch = null;
 canvas.addEventListener('pointerdown', (e) => {
-    if (e.pointerType === 'touch') {
-        touches.set(e.pointerId, { x: e.clientX, y: e.clientY });
-        if (touches.size === 2) {
-            const [a, b] = [...touches.values()];
-            pinch = { d: Math.hypot(a.x - b.x, a.y - b.y) };
-            drag = null;
-            return;
-        }
-    }
-    sfx.unlock();
     drag = { x: e.clientX, y: e.clientY, moved: false, t: performance.now() };
     renderer.dragging = true;
     renderer.cam.vx = renderer.cam.vy = 0;
@@ -684,15 +664,6 @@ canvas.addEventListener('pointerdown', (e) => {
 canvas.addEventListener('pointermove', (e) => {
     const r = canvas.getBoundingClientRect();
     const sx = e.clientX - r.left, sy = e.clientY - r.top;
-    if (touches.has(e.pointerId)) touches.set(e.pointerId, { x: e.clientX, y: e.clientY });
-    if (pinch && touches.size === 2) {
-        const [a, b] = [...touches.values()];
-        const d = Math.hypot(a.x - b.x, a.y - b.y);
-        renderer.zoomAt((a.x + b.x) / 2 - r.left, (a.y + b.y) / 2 - r.top, d / pinch.d);
-        const c = renderer.cam; c.x = c.tx; c.y = c.ty; c.z = c.tz;
-        pinch.d = d;
-        return;
-    }
     if (drag) {
         const dx = e.clientX - drag.x, dy = e.clientY - drag.y;
         if (Math.abs(dx) + Math.abs(dy) > 3) drag.moved = true;
@@ -715,19 +686,15 @@ canvas.addEventListener('pointermove', (e) => {
     }
     showTip(id, e.clientX, e.clientY);
 });
-const endTouch = (e) => { touches.delete(e.pointerId); if (touches.size < 2) pinch = null; };
-canvas.addEventListener('pointercancel', (e) => { endTouch(e); drag = null; renderer.dragging = false; });
+canvas.addEventListener('pointercancel', () => { drag = null; renderer.dragging = false; });
 canvas.addEventListener('pointerup', (e) => {
-    const wasPinch = !!pinch;
-    endTouch(e);
-    if (wasPinch) { drag = null; renderer.dragging = false; return; }
     canvas.classList.remove('grabbing');
     renderer.dragging = false;
     if (drag && !drag.moved) {
         const r = canvas.getBoundingClientRect();
         const id = renderer.pick(e.clientX - r.left, e.clientY - r.top);
         const n = id !== null ? scene.g.nodes.get(id) : null;
-        if (n && n.t === 'and') { S.target = S.target === id ? null : id; sfx.key(); }
+        if (n && n.t === 'and') { S.target = S.target === id ? null : id; }
         else S.target = null;
         renderer.cam.vx = renderer.cam.vy = 0;
         updateCone();
@@ -773,7 +740,6 @@ function pressKey(k, shift) {
     if (!def) return;
     const cap = $(`#key-${k}`);
     if (cap) { cap.classList.add('pressed'); setTimeout(() => cap.classList.remove('pressed'), 140); }
-    sfx.key();
     enqueue([def.text(shift)]);
 }
 
@@ -792,7 +758,7 @@ document.addEventListener('keydown', (e) => {
     switch (e.key) {
         case ' ': e.preventDefault(); S.playing ? pause() : play(); break;
         case 'ArrowRight': e.preventDefault(); pause(); if (e.shiftKey) nextPass(); else seekTo(S.pos + 1); break;
-        case 'ArrowLeft': e.preventDefault(); pause(); if (e.shiftKey) prevPass(); else { seekTo(S.pos - 1); sfx.back(); } break;
+        case 'ArrowLeft': e.preventDefault(); pause(); if (e.shiftKey) prevPass(); else seekTo(S.pos - 1); break;
         case 'Home': pause(); seekTo(0); break;
         case 'End': pause(); seekTo(total()); break;
         case 'Backspace': e.preventDefault(); undoPass(); break;
@@ -809,7 +775,6 @@ document.addEventListener('keydown', (e) => {
             else if (k === 'p') { renderer.showCritical = !renderer.showCritical; refreshTransport(); toast(renderer.showCritical ? 'critical path on' : 'critical path off'); }
             else if (k === 'c') { S.follow = !S.follow; refreshTransport(); toast(S.follow ? 'camera follows the action' : 'camera free'); }
             else if (k === 'i') toggleInspector();
-            else if (k === 'm') { sfx.toggle(); refreshTransport(); toast(sfx.muted ? 'sound off' : 'sound on'); }
             else if (k === 'o') openMenu();
             else if (k === '?' || e.key === '?') toggleHelp();
             else if (k === '/' || k === ':') { e.preventDefault(); $('#cmd').focus(); }
@@ -820,7 +785,6 @@ document.addEventListener('keyup', (e) => { if (e.key === 'Shift') document.body
 function undoPass() {
     pause();
     seekTo(startOf(where(S.pos).pass));
-    sfx.back();
 }
 function redoPass() { pause(); const st = stepAt(S.pos); if (st) seekTo(endOf(st.i)); }
 function prevPass() { undoPass(); }
@@ -828,8 +792,8 @@ function nextPass() { redoPass(); }
 
 // buttons
 document.querySelectorAll('.keycap[data-key]').forEach(b => b.addEventListener('click', (e) => pressKey(b.dataset.key, e.shiftKey)));
-document.querySelectorAll('[data-macro]').forEach(b => b.addEventListener('click', () => { sfx.key(); enqueue(PRESETS[b.dataset.macro].split(';').map(s => s.trim()), { local: false }); }));
-$('#btn-play').addEventListener('click', () => { sfx.unlock(); S.playing ? pause() : play(); });
+document.querySelectorAll('[data-macro]').forEach(b => b.addEventListener('click', () => { enqueue(PRESETS[b.dataset.macro].split(';').map(s => s.trim()), { local: false }); }));
+$('#btn-play').addEventListener('click', () => { S.playing ? pause() : play(); });
 $('#btn-prev').addEventListener('click', () => { pause(); seekTo(S.pos - 1); });
 $('#btn-next').addEventListener('click', () => { pause(); seekTo(S.pos + 1); });
 $('#btn-start').addEventListener('click', () => { pause(); seekTo(0); });
@@ -843,7 +807,6 @@ document.querySelectorAll('[data-toggle]').forEach(b => b.addEventListener('clic
     const k = b.dataset.toggle;
     if (k === 'follow') S.follow = !S.follow;
     else if (k === 'critical') renderer.showCritical = !renderer.showCritical;
-    else if (k === 'sound') sfx.toggle();
     else if (k === 'inspector') { toggleInspector(); return; }
     else if (k === 'help') { toggleHelp(); return; }
     else if (k === 'fit') { renderer.fit(); return; }

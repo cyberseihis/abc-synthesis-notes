@@ -31,9 +31,8 @@ circuit change, change by change. Everything runs in the browser.
   pairings; fraig's SAT calls. Clicking a candidate rewinds to just before
   the change and paints its cut, MFFC or divisors onto the circuit.
 * **The console** accepts ABC scripts (`rs -K 10 -N 2; b`, or a preset name)
-  and logs every pass in ABC's style. Sound cues can be muted with `M`;
-  `?` lists every key. `#c=epfl/ctrl&s=resyn2` in the URL loads a circuit and
-  runs a script.
+  and logs every pass in ABC's style. `?` lists every key.
+  `#c=epfl/ctrl&s=resyn2` in the URL loads a circuit and runs a script.
 
 Supported commands: `strash`, `balance`/`b` (`-l`), `rewrite`/`rw`/`rwz`
 (`-z -l`), `refactor`/`rf`/`rfz` (`-N -z -l`), `resub`/`rs`/`rsz`
@@ -109,7 +108,7 @@ the `dar`-family commands (`dc2`, `drw`, `&`-commands), and mapping.
 * `ui/app.js` — controller: history, playback, keys, inspector, console;
   `ui/scene.js` — layout and animation state; `ui/render.js` — canvas
   renderer and camera; `ui/timeline.js` — the sequencer;
-  `ui/graphstate.js` — replaying edits; `ui/audio.js` — synthesized sound;
+  `ui/graphstate.js` — replaying edits;
   `ui/inspect.js` — what each pass's decisions look like; `ui/graph.js` —
   small SVG drawings in the inspector; `ui/worker.js` — runs the engine
 * `examples/` — copies of `../../examples/*.blif` (so GitHub Pages can serve
