@@ -6,14 +6,16 @@
 
 import { reconvCut, mffc, coneTruth } from '../cuts.js';
 import { truthToGraph, coverToString } from '../factor.js';
-import { DecGraph, toNetworkCount } from '../dec.js';
+import { DecGraph, toNetworkCount, fullCost } from '../dec.js';
 import * as TT from '../truth.js';
-import { LevelKeeper, commitGraph, window, litName } from './common.js';
+import { LevelKeeper, commitGraph } from './common.js';
 
 export function refactorPass(aig, opts, tr) {
     const nodeSizeMax = opts.nodeSizeMax || 10;
     const useZeros = !!opts.useZeros;
-    const nMinSaved = useZeros ? 0 : 1;
+    // a hand-picked change is accepted whatever it costs (see `force`)
+    const forced = !!opts.force;
+    const nMinSaved = forced ? -Infinity : useZeros ? 0 : 1;
     const updateLevel = opts.updateLevel !== false;
     aig.cleanup();
     const lk = new LevelKeeper(aig, updateLevel);
@@ -23,9 +25,7 @@ export function refactorPass(aig, opts, tr) {
         if (!aig.isAnd(id) || aig.dead[id]) continue;
         if (opts.only && !opts.only.has(id)) continue;
         const D = tr.begin(id);
-        let leaves = null, cone = null;
         const bail = (outcome, gain = 0) => {
-            if (D) D.before = window(aig, [id], leaves, cone || []);
             tr.end(outcome, gain);
             tr.finish();
         };
@@ -33,7 +33,7 @@ export function refactorPass(aig, opts, tr) {
         lk.ensure();
         const required = lk.required(id);
         const cut = reconvCut(aig, id, nodeSizeMax, 2);
-        leaves = cut.leaves;
+        const leaves = cut.leaves;
         const nVars = leaves.length;
         const ct = coneTruth(aig, id, leaves);
         if (D) {
@@ -53,13 +53,13 @@ export function refactorPass(aig, opts, tr) {
             const cone0 = mffc(aig, id, null);
             const gain = cone0.length;
             const g = TT.isConst0(truth) ? DecGraph.const0() : DecGraph.const1();
-            if (D) { D.constant = TT.isConst0(truth) ? 0 : 1; D.mffc = cone0; D.saved = gain; D.before = window(aig, [id], leaves, cone0); }
+            if (D) { D.constant = TT.isConst0(truth) ? 0 : 1; D.mffc = cone0; D.saved = gain; }
             const ch = commitGraph(aig, id, g);
             lk.afterReplace(ch.seeds);
             tr.commit({ gain, kind: 'constant', created: ch.created, deleted: ch.deleted, ops: ch.ops, leaves, newLit: ch.newLit });
             tr.end('replaced by constant', gain);
             if (D) D.change = ch;
-            tr.finish(() => window(aig, [ch.newLit >> 1], leaves, []));
+            tr.finish();
             continue;
         }
 
@@ -75,24 +75,21 @@ export function refactorPass(aig, opts, tr) {
             D.factoredAnds = graph.nNodes;
         }
         const boundary = new Set(leaves);
-        cone = mffc(aig, id, boundary);
+        const cone = mffc(aig, id, boundary);
         const inMffc = new Set(cone);
         const saved = cone.length;
         for (let i = 0; i < nVars; i++) graph.nodes[i].func = leaves[i] << 1;
         const steps = D ? [] : null;
-        const added = toNetworkCount(aig, id, graph, saved, required, (n) => inMffc.has(n), steps);
-        if (D) { D.mffc = cone.slice(); D.saved = saved; D.added = added; D.steps = steps; }
+        const added = toNetworkCount(aig, id, graph, forced ? Infinity : saved, forced ? Infinity : required, (n) => inMffc.has(n), steps);
+        if (D) { D.mffc = cone.slice(); D.saved = saved; D.added = added; D.steps = steps; D.full = fullCost(aig, id, graph, (n) => inMffc.has(n)); }
         if (added === -1) { bail(steps && steps.length && /deep/.test(steps[steps.length - 1].verdict) ? 'too deep' : 'no gain (too many new nodes)'); continue; }
         if (saved - added < nMinSaved) { bail(saved - added === 0 ? 'zero gain' : 'no gain', saved - added); continue; }
         const gain = saved - added;
-        if (D) D.before = window(aig, [id], leaves, cone);
         const ch = commitGraph(aig, id, graph);
         lk.afterReplace(ch.seeds);
         tr.commit({ gain, kind: `${nVars}-leaf cut`, created: ch.created, deleted: ch.deleted, ops: ch.ops, leaves, newLit: ch.newLit });
         tr.end('refactored', gain);
         if (D) D.change = ch;
-        tr.finish(() => window(aig, [ch.newLit >> 1], leaves, ch.created));
+        tr.finish();
     }
 }
-
-export { litName };

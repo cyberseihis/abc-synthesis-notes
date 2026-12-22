@@ -87,8 +87,9 @@ const PASS_FNS = {
     fraig: fraigPass,
 };
 
-// In-place passes mutate the AIG they are given; rebuild passes return a new
-// one. Either way the result is compacted into a snapshot afterwards.
+// rewrite, refactor and resub edit the AIG they are given; balance and fraig
+// return a new one and describe it as edits through a Mirror. Either way the
+// result is compacted into a snapshot afterwards.
 function runOne(cmd, input, tr, extra = {}) {
     const opts = { ...parseOpts(cmd.pass, cmd.args), ...extra };
     if (cmd.pass === 'strash') {
@@ -96,18 +97,27 @@ function runOne(cmd, input, tr, extra = {}) {
         // that creation order; an AIG read from AIGER is re-strashed in DFS order
         if (input.net) {
             const aiger = input.net.kind.startsWith('AIGER');
-            return { aig: strashPass(input.net, opts, tr), origMap: null, inPlace: false, order: aiger ? 'dfs' : 'creation', sortFanouts: aiger };
+            return { aig: strashPass(input.net, opts, tr), order: aiger ? 'dfs' : 'creation', sortFanouts: aiger };
         }
         // already an AIG: strash = rehash copy (no change)
         const aig = Aig.fromSnapshot(input.snap);
-        return { aig, origMap: null, inPlace: true };
+        return { aig };
     }
     const aig = Aig.fromSnapshot(input.snap);
     const fn = PASS_FNS[cmd.pass];
     const res = fn(aig, opts, tr);
     // rebuilding passes keep creation order; rw/rf/rs end with Abc_NtkReassignIds
-    if (res && res.aig) return { aig: res.aig, origMap: res.origMap, inPlace: false, order: 'creation' };
-    return { aig, origMap: null, inPlace: true, order: 'dfs' };
+    if (res && res.aig) {
+        // edits left over once the outputs are connected belong to the last change
+        const tail = tr.mirror.take();
+        if (tail.length) {
+            const last = tr.commits[tr.commits.length - 1];
+            if (last) last.ops.push(...tail);
+            else { tr.begin(0, 'outputs'); tr.commit({ gain: 0, kind: 'cleanup', created: [], deleted: [], ops: tail, newLit: 0 }); tr.end('cleanup'); }
+        }
+        return { aig: res.aig, order: 'creation' };
+    }
+    return { aig, order: 'dfs' };
 }
 
 export class Session {
@@ -132,8 +142,9 @@ export class Session {
     }
 
     // Interactive use: run one command on top of the state after pass `base`
-    // (dropping any later history). `extra` are engine options such as
-    // { only: Set(nodeIds) } to visit only some nodes.
+    // (dropping any later history). `extra` are engine options: { only:
+    // Set(nodeIds) } visits only some nodes, { force } takes a hand-picked
+    // candidate (rewrite: { cut, graph }; refactor and resub: any value).
     apply(cmd, base = this.passes.length - 1, extra = {}) {
         this.passes.length = base + 1;
         this.snaps.length = base + 1;
@@ -153,17 +164,34 @@ export class Session {
             index: i, cmd: cmd.text, pass: cmd.pass, implicit: !!cmd.implicit, extra,
             before, after, ms,
             visits: tr.visits, commits: tr.commits, counters: tr.counters,
-            diff: diffInfo(input.snap, out, map, tr),
-            // how node ids continue into the next pass: for in-place passes,
-            // working id (input ids plus nodes created during the pass) ->
-            // output id; for rebuilding passes, input id -> output id of the
-            // node it became (several inputs can merge into one)
-            remap: remapOf(input.snap, out, map),
-            inPlace: !!out.inPlace,
+            // node ids while the pass ran -> ids in its output (-1: gone)
+            remap: tr.mirror ? tr.mirror.remap(out.aig, map) : Int32Array.from(map),
         };
         this.passes[i] = rec;
         this.snaps[i] = snap;
         return rec;
+    }
+
+    // Run one command on the state after pass `base` without keeping it.
+    // Used to answer "what would this pass do from here?".
+    dry(cmd, base = this.passes.length - 1) {
+        const tr = new PassTracer();
+        const out = runOne(cmd, { snap: this.snaps[base] }, tr);
+        const { snap } = out.aig.compact(out.order || 'dfs');
+        return { snap, after: snapshotStats(snap), commits: tr.commits };
+    }
+
+    // The full decision the pass would take at one node of the state after
+    // pass `base`, without keeping the result.
+    whatIf(cmd, base, node) {
+        const tr = new PassTracer({ visit: 0 });
+        try {
+            runOne(cmd, { snap: this.snaps[base] }, tr, { only: new Set([node]) });
+        } catch (e) {
+            if (e instanceof ProbeDone) return e.result;
+            throw e;
+        }
+        return null;
     }
 
     // Candidate-level detail for visit `v` of pass `i`.
@@ -180,61 +208,6 @@ export class Session {
     }
 }
 
-function remapOf(inSnap, out, map) {
-    if (!inSnap) return null;
-    if (out.inPlace) return Int32Array.from(map);
-    const nIn = inSnap.piNames.length + 1 + inSnap.ands.length / 2;
-    const r = new Int32Array(nIn).fill(-1);
-    for (let id = 0; id < nIn; id++) {
-        const l = out.origMap ? out.origMap[id] : undefined;
-        if (l === undefined || l < 0) continue;
-        r[id] = map[l >> 1];
-    }
-    return r;
-}
-
 function now() {
     return (typeof performance !== 'undefined' ? performance : Date).now();
-}
-
-// Relate the pass input and output: which input nodes were removed, which
-// output nodes are new, and where each surviving node went.
-function diffInfo(inSnap, out, map, tr) {
-    if (!inSnap) return null;
-    const nIn = inSnap.piNames.length + 1 + inSnap.ands.length / 2;
-    if (out.inPlace) {
-        // ids < nIn are the input nodes (fromSnapshot keeps ids)
-        const survive = new Int32Array(nIn);
-        const removed = [];
-        for (let id = 0; id < nIn; id++) {
-            survive[id] = map[id];
-            if (map[id] < 0) removed.push(id);
-        }
-        const added = [];
-        const bornIn = {};
-        for (const c of tr.commits) for (const id of c.created || []) bornIn[id] = c.visit;
-        for (let id = nIn; id < map.length; id++) if (map[id] >= 0) added.push(map[id]);
-        const born = {};
-        for (const [id, visit] of Object.entries(bornIn)) if (map[id] >= 0) born[map[id]] = visit;
-        return { removed, added, survive: Array.from(survive), born };
-    }
-    if (out.origMap) {
-        // rebuild passes report old id -> new literal for nodes they copied
-        const survive = new Int32Array(nIn).fill(-1);
-        const hit = new Set();
-        for (let id = 0; id < nIn; id++) {
-            const l = out.origMap[id];
-            if (l === undefined || l < 0) continue;
-            const nid = map[l >> 1];
-            if (nid >= 0) { survive[id] = nid; hit.add(nid); }
-        }
-        const removed = [];
-        for (let id = 1; id < nIn; id++) if (survive[id] < 0) removed.push(id);
-        const added = [];
-        const nOut = map.reduce((m, x) => Math.max(m, x), 0) + 1;
-        const nCi = inSnap.piNames.length;
-        for (let nid = nCi + 1; nid < nOut; nid++) if (!hit.has(nid)) added.push(nid);
-        return { removed, added, survive: Array.from(survive), born: {} };
-    }
-    return null;
 }

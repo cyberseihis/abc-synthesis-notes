@@ -5,8 +5,8 @@
 import { CutManager, mffc } from '../cuts.js';
 import { npn4 } from '../npn4.js';
 import { rwrLibrary, classSubgraphs } from '../rwrlib.js';
-import { toNetworkCount } from '../dec.js';
-import { LevelKeeper, commitGraph, window, litName } from './common.js';
+import { toNetworkCount, fullCost } from '../dec.js';
+import { LevelKeeper, commitGraph, litName } from './common.js';
 
 const hex4 = (t) => t.toString(16).toUpperCase().padStart(4, '0');
 
@@ -28,7 +28,6 @@ export function rewritePass(aig, opts, tr) {
         const D = tr.begin(id);
         let best = null;
         const bail = (outcome, gain = 0) => {
-            if (D) D.before = window(aig, [id], best ? best.fanins.map(l => l >> 1) : null, best ? best.mffc : []);
             tr.end(outcome, gain);
             tr.finish();
         };
@@ -41,6 +40,7 @@ export function rewritePass(aig, opts, tr) {
             D.level = aig.level[id];
             D.required = required === Infinity ? null : required;
             D.cuts = [];
+            D.pick = null;
         }
         let gainBest = -1;
         // skip the trivial cut (ABC starts at pCut->pNext)
@@ -96,12 +96,24 @@ export function rewritePass(aig, opts, tr) {
                         graph: g.describe(fanins.map(l => litName(aig, l))),
                         nAnds: g.nNodes,
                         added, gain: added < 0 ? null : saved - added, steps,
+                        full: fullCost(aig, id, g, (n) => inMffc.has(n)),
                     });
                 }
                 if (added === -1) continue;
                 if (cutGain < saved - added) { cutGain = saved - added; cutGraph = gi; cutAdded = added; }
             }
             if (rec) { rec.status = cutGraph === null ? 'no usable subgraph' : 'evaluated'; rec.gain = cutGraph === null ? null : cutGain; rec.best = cutGraph; }
+            if (opts.force) {
+                // a hand-picked candidate: taken whatever it costs
+                if (ci - 1 !== opts.force.cut || !subgraphs[opts.force.graph]) continue;
+                const g = subgraphs[opts.force.graph].graph;
+                for (let k = 0; k < g.nLeaves; k++) g.nodes[k].func = fanins[k];
+                const full = fullCost(aig, id, g, (n) => inMffc.has(n));
+                if (!full) continue;
+                gainBest = saved - full.added;
+                best = { ci, cut, fanins, graphIndex: opts.force.graph, subgraphs, compl: (phase >> 4) & 1, saved, added: full.added, npnClass: npn.map[uTruth], mffc: cone };
+                continue;
+            }
             if (cutGraph !== null && gainBest < cutGain) {
                 gainBest = cutGain;
                 best = { ci, cut, fanins, graphIndex: cutGraph, subgraphs, compl: (phase >> 4) & 1, saved, added: cutAdded, npnClass: npn.map[uTruth], mffc: cone };
@@ -109,14 +121,14 @@ export function rewritePass(aig, opts, tr) {
         }
 
         if (D) D.bestCut = best ? best.ci - 1 : null;
-        if (gainBest === -1) { bail('no candidate'); continue; }
-        if (!(gainBest > 0 || (gainBest === 0 && useZeros))) { bail(gainBest === 0 ? 'zero gain' : 'no gain', gainBest); continue; }
+        if (!best) { bail('no candidate'); continue; }
+        if (!opts.force && !(gainBest > 0 || (gainBest === 0 && useZeros))) { bail(gainBest === 0 ? 'zero gain' : 'no gain', gainBest); continue; }
         // commit
         const g = best.subgraphs[best.graphIndex].graph.clone();
         for (let k = 0; k < g.nLeaves; k++) g.nodes[k].func = best.fanins[k];
         if (best.compl) g.complement();
         if (D) {
-            D.before = window(aig, [id], best.fanins.map(l => l >> 1), best.mffc);
+            D.pick = { cut: best.ci - 1, graph: best.graphIndex };
             D.commitGraph = g.describe(best.fanins.map(l => litName(aig, l)));
         }
         const ch = commitGraph(aig, id, g);
@@ -128,7 +140,7 @@ export function rewritePass(aig, opts, tr) {
         });
         tr.end('rewritten', gainBest);
         if (D) { D.change = ch; }
-        tr.finish(() => window(aig, [ch.newLit >> 1], best.fanins.map(l => l >> 1), ch.created));
+        tr.finish();
     }
     aig.onUnhash = null;
     tr.count('nodesAfter', aig.nAnds);

@@ -1,7 +1,6 @@
 // Helpers shared by the in-place AIG passes (rewrite, refactor, resub).
 
 import { toNetwork } from '../dec.js';
-import { captureWindow } from '../trace.js';
 
 // Required-level bookkeeping (Abc_NtkStartReverseLevels / Abc_ObjRequiredLevel).
 // Forward levels are recomputed exactly when the AIG changed (ABC's
@@ -108,10 +107,6 @@ export function commitGraph(aig, root, graph) {
         seeds,
         ops,
     };
-}
-
-export function window(aig, focus, stopAt, extra) {
-    return captureWindow(aig, focus, { depth: 3, stopAt, extra });
 }
 
 export function litName(aig, l) {
