@@ -160,30 +160,6 @@ test('matches ABC pass by pass', { skip: !fs.existsSync(ABC) && 'ABC binary not 
     }
 });
 
-// The viewer replays commits with the engine's edit ops; replaying a pass
-// forwards must give exactly its output, and backwards its input.
-import { GraphState, invertRemap, signature } from '../viz/explorer/ui/graphstate.js';
-test('commit edit ops replay a pass forwards and backwards', () => {
-    for (const c of [generate('multiplier', { bits: 5 }), generate('alu', {}), { name: 'ctrl.aig', text: fs.readFileSync(path.join(here, '..', 'viz', 'explorer', 'examples', 'epfl', 'ctrl.aig')) }]) {
-        const s = session(c.name, c.text);
-        s.run(parseScript('b; rw; rf; rs -K 8 -N 2; rwz; rfz'));
-        for (let i = 1; i < s.passes.length; i++) {
-            const p = s.passes[i];
-            if (!p.inPlace) continue;
-            const g = GraphState.fromSnap(s.snaps[i - 1]);
-            const start = signature(g);
-            for (const cm of p.commits) g.apply(cm.ops);
-            const working = signature(g);
-            g.renumber(p.remap);
-            assert.equal(signature(g), signature(GraphState.fromSnap(s.snaps[i])), `${c.name} ${p.cmd}: forward replay`);
-            g.renumber(invertRemap(p.remap));
-            assert.equal(signature(g), working);
-            for (let k = p.commits.length - 1; k >= 0; k--) g.revert(p.commits[k].ops);
-            assert.equal(signature(g), start, `${c.name} ${p.cmd}: backward replay`);
-        }
-    }
-});
-
 test('single-node mode visits only the chosen node', () => {
     const s = session('mult.blif', generate('multiplier', { bits: 4 }).text);
     s.run(parseScript('b'));

@@ -8,7 +8,7 @@
 import { reconvCut, mffc } from '../cuts.js';
 import { DecGraph, edge } from '../dec.js';
 import * as TT from '../truth.js';
-import { LevelKeeper, commitGraph, window, litName } from './common.js';
+import { LevelKeeper, commitGraph } from './common.js';
 
 const DIV1_MAX = 150, DIV2_MAX = 500;
 
@@ -16,7 +16,7 @@ export function resubPass(aig, opts, tr) {
     const cutMax = opts.cutMax || 8;
     const nSteps = opts.steps === undefined ? 1 : opts.steps;
     const useZeros = !!opts.useZeros;
-    const nMinSaved = useZeros ? 0 : 1;
+    const nMinSaved = opts.force ? -Infinity : useZeros ? 0 : 1;
     const updateLevel = opts.updateLevel !== false;
     aig.cleanup();
     const lk = new LevelKeeper(aig, updateLevel);
@@ -26,9 +26,7 @@ export function resubPass(aig, opts, tr) {
         if (!aig.isAnd(id) || aig.dead[id]) continue;
         if (opts.only && !opts.only.has(id)) continue;
         const D = tr.begin(id);
-        let leaves = null, cone = null;
         const bail = (outcome, gain = 0) => {
-            if (D) D.before = window(aig, [id], leaves, cone || []);
             tr.end(outcome, gain);
             tr.finish();
         };
@@ -36,19 +34,17 @@ export function resubPass(aig, opts, tr) {
         lk.ensure();
         const required = lk.required(id);
         const cut = reconvCut(aig, id, cutMax, 100000);
-        leaves = cut.leaves;
+        const leaves = cut.leaves;
         const res = evalNode(aig, id, leaves, nSteps, required, cutMax, D);
-        cone = res.mffc;
         if (!res.graph) { bail(res.reason || 'no resubstitution', 0); continue; }
         if (res.gain < nMinSaved) { bail(res.gain === 0 ? 'zero gain' : 'no gain', res.gain); continue; }
-        if (D) D.before = window(aig, [id], leaves, cone);
         const ch = commitGraph(aig, id, res.graph);
         lk.afterReplace(ch.seeds);
         tr.commit({ gain: res.gain, kind: res.kind, created: ch.created, deleted: ch.deleted, ops: ch.ops, leaves, newLit: ch.newLit });
         tr.count('resub:' + res.kind);
         tr.end('resubstituted', res.gain);
         if (D) D.change = ch;
-        tr.finish(() => window(aig, [ch.newLit >> 1], leaves, ch.created));
+        tr.finish();
     }
 }
 
@@ -313,5 +309,3 @@ function evalNode(aig, root, leaves, nSteps, required, cutMax, D) {
     if (D) D.reason = 'no resubstitution with up to 2 new gates';
     return { graph: null, mffc: cone, reason: 'no resubstitution found' };
 }
-
-export { litName };

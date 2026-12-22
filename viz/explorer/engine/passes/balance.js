@@ -4,7 +4,7 @@
 // with the default options (no duplication, not selective, update levels).
 
 import { Aig } from '../aig.js';
-import { captureWindow } from '../trace.js';
+import { Mirror } from '../mirror.js';
 
 export function balancePass(oldAig, opts, tr) {
     const updateLevel = opts.updateLevel !== false;
@@ -17,12 +17,13 @@ export function balancePass(oldAig, opts, tr) {
     aig.nLatches = oldAig.nLatches;
     aig.latchInit = oldAig.latchInit.slice();
 
+    const mirror = tr.mirror = new Mirror(oldAig);
     const lev = (l) => aig.level[l >> 1];
     const idOf = (l) => l >> 1;
 
     // Abc_NodeBalanceCone_rec: collect supergate inputs (literals of oldAig).
     const collect = (root) => {
-        const sup = [];
+        const sup = [], interior = [];
         const marked = new Set();
         let ret = 0;
         const rec = (l, first) => {
@@ -37,25 +38,28 @@ export function balancePass(oldAig, opts, tr) {
                 marked.add(n);
                 return 0;
             }
+            if (!first) interior.push(n);
             const r1 = rec(oldAig.f0[n], false);
             const r2 = rec(oldAig.f1[n], false);
             if (r1 === -1 || r2 === -1) return -1;
             return r1 || r2;
         };
         ret = rec(root << 1, true);
-        return { sup, contradiction: ret === -1, duplicate: ret === 1 };
+        return { sup, interior: interior.reverse(), contradiction: ret === -1, duplicate: ret === 1 };
     };
 
     const balanceRec = (oldId) => {
         if (copy.has(oldId)) return copy.get(oldId);
         // iterative-ish: recurse via explicit stack on supergate inputs
-        const { sup, contradiction, duplicate } = collect(oldId);
+        const { sup, interior, contradiction, duplicate } = collect(oldId);
         if (contradiction) {
             const D = tr.begin(oldId);
-            if (D) Object.assign(D, { kind: 'balance', inputs: sup.slice(), contradiction: true });
+            if (D) Object.assign(D, { kind: 'balance', inputs: sup.slice(), interior, contradiction: true, steps: [], sorted: [], result: 0 });
             copy.set(oldId, 0);
+            mirror.settle(aig, oldId, 0, [], interior);
+            tr.commit({ gain: 0, kind: 'constant', created: [], deleted: [], ops: mirror.take() });
             tr.end('constant 0 (x·¬x)', 0);
-            tr.finish(() => null);
+            tr.finish();
             return 0;
         }
         const inputs = sup.map(l => balanceRec(l >> 1) ^ (l & 1));
@@ -108,20 +112,23 @@ export function balancePass(oldAig, opts, tr) {
         const newLevel = lev(res);
         const created = [];
         for (let id = createdBefore; id < aig.objCount(); id++) created.push(id);
+        mirror.settle(aig, oldId, res, created, interior);
+        const ops = mirror.take();
         if (D) {
+            // literals are given as the mirror's nodes, levels alongside
+            const at = (l) => ({ lit: mirror.lit(l), level: lev(l) });
             Object.assign(D, {
-                kind: 'balance', inputs: sup.slice(), inputsNew: inputs, sorted, steps, duplicate,
-                oldLevel, newLevel, result: res, created,
-                before: captureWindow(oldAig, [oldId], { stopAt: sup.map(l => l >> 1), depth: 2 }),
+                kind: 'balance', inputs: sup.slice(), interior, duplicate,
+                sorted: sorted.map(at),
+                steps: steps.map(s => ({ a: at(s.a), b: at(s.b), r: at(s.r), hit: s.hit })),
+                oldLevel, newLevel, result: mirror.lit(res),
             });
         }
-        if (sup.length > 2) {
-            tr.commit({ gain: oldLevel - newLevel, kind: `${sup.length}-input supergate`, created, deleted: [] });
-            tr.end(newLevel < oldLevel ? 'depth reduced' : 'rebuilt', oldLevel - newLevel, { width: sup.length });
-        } else {
-            tr.end('copied', 0, { width: sup.length });
-        }
-        tr.finish(() => captureWindow(aig, [res >> 1], { stopAt: inputs.map(l => l >> 1), depth: 2 }));
+        // a supergate whose tree comes out the way it was is no change
+        if (ops.length) tr.commit({ gain: oldLevel - newLevel, kind: `${sup.length}-input AND`, created: [], deleted: [], leaves: sup.map(l => l >> 1), ops, newLit: mirror.lit(res) });
+        const same = !ops.length && sup.length > 2 ? 'already balanced' : 'copied';
+        tr.end(!ops.length ? same : newLevel < oldLevel ? 'depth reduced' : 'rebuilt', oldLevel - newLevel, { width: sup.length });
+        tr.finish();
         return res;
     };
 
@@ -147,7 +154,6 @@ export function balancePass(oldAig, opts, tr) {
         aig.addPo(nl ^ (l & 1), oldAig.poNames[i]);
     }
     aig.cleanup();
-    const origMap = {};
-    for (const [k, v] of copy) origMap[k] = v;
-    return { aig, origMap };
+    mirror.finish(aig);
+    return { aig };
 }

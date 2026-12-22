@@ -138,6 +138,16 @@ export function toNetworkCount(aig, rootId, g, nodeMax, levelMax, inMffc, steps)
     return counter;
 }
 
+// What building `g` costs with no limits: { added, level }, or null when the
+// graph would rebuild the root itself.
+export function fullCost(aig, rootId, g, inMffc) {
+    if (g.isConst) return { added: 0, level: 0 };
+    if (g.isVar()) return { added: 0, level: aig.level[g.nodes[eNode(g.root)].func >> 1] };
+    const steps = [];
+    const added = toNetworkCount(aig, rootId, g, Infinity, Infinity, inMffc, steps);
+    return added < 0 ? null : { added, level: g.nodes[eNode(g.root)].level, steps };
+}
+
 // Dec_GraphToNetwork: build the graph in the AIG; returns the root literal and
 // the list of AND nodes that were freshly created.
 export function toNetwork(aig, g) {

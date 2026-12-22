@@ -12,18 +12,24 @@
 
 import { Aig } from '../aig.js';
 import { Solver, encodeCones } from '../sat.js';
-import { captureWindow } from '../trace.js';
+import { Mirror } from '../mirror.js';
 
 const RAND_WORDS = 64;     // 2048 random patterns, as fraig's -R default
 const DYN_WORDS = 64;      // room for 2048 counterexample patterns
 
+// gates removed minus gates added
+const net = (ops) => ops.reduce((k, o) => k + (o[0] === '-') - (o[0] === '+'), 0);
+
 export function fraigPass(oldAig, opts, tr) {
+    // gain of the commit made for the current node, if any
+    const last = () => { const c = tr.commits[tr.commits.length - 1]; return c && c.visit === tr.cur ? c.gain : 0; };
     const conflictLimit = opts.conflicts || 100;
     const g = new Aig();
     g.modelName = oldAig.modelName;
     g.nLatches = oldAig.nLatches;
     g.latchInit = oldAig.latchInit.slice();
     const copy = new Map([[0, 0]]);
+    const mirror = tr.mirror = new Mirror(oldAig);
     const W = RAND_WORDS + DYN_WORDS;
     const sims = [new Uint32Array(W)];          // indexed by new node id
     let seed = 0x9E3779B9;
@@ -126,18 +132,22 @@ export function fraigPass(oldAig, opts, tr) {
         const fa = oldAig.f0[oid], fb = oldAig.f1[oid];
         const a = copy.get(fa >> 1) ^ (fa & 1), b = copy.get(fb >> 1) ^ (fb & 1);
         const hit = g.lookup(a, b);
-        if (D) { D.kind = 'fraig'; D.fanins = [a, b]; D.tries = []; D.before = captureWindow(oldAig, [oid], { depth: 3 }); }
+        if (D) { D.kind = 'fraig'; D.tries = []; D.patterns = RAND_WORDS * 32 + nCex; }
         if (hit >= 0) {
             copy.set(oid, hit);
-            if (D) D.strashHit = hit;
-            tr.end('structural duplicate', 0);
-            tr.finish(() => captureWindow(g, [hit >> 1], { depth: 3 }));
+            if (D) D.strashHit = mirror.lit(hit);
+            mirror.settle(g, oid, hit, []);
+            const ops = mirror.take();
+            if (ops.length) tr.commit({ gain: net(ops), kind: 'same inputs', created: [], deleted: [], ops, newLit: mirror.lit(hit) });
+            tr.end('structural duplicate', last());
+            tr.finish();
             continue;
         }
         let s = andSim(a, b);
         let merged = -1, undecided = false;
         for (let guard = 0; guard < 64 && merged < 0; guard++) {
             const k = key(s);
+            if (D) D.signature = Array.from(s.subarray(0, 2));
             const cands = (classes.get(k.h) || []).filter(c => sameUpTo(s, sims[c], (k.ph ^ (sims[c][0] & 1))));
             if (!cands.length) break;
             let refined = false;
@@ -145,7 +155,7 @@ export function fraigPass(oldAig, opts, tr) {
                 const rel = (s[0] & 1) ^ (sims[cnd][0] & 1);
                 const target = (cnd << 1) | rel;
                 const res = prove(a, b, target);
-                const entry = { cand: cnd, rel, result: res.equal === true ? 'proved equal' : res.equal === null ? 'undecided' : 'counterexample', conflicts: res.conflicts };
+                const entry = { cand: mirror.h.get(cnd), rel, sig: D ? [Array.from(s.subarray(0, 2)), Array.from(sims[cnd].subarray(0, 2))] : null, result: res.equal === true ? 'proved equal' : res.equal === null ? 'undecided' : 'counterexample', conflicts: res.conflicts };
                 if (res.equal === true) {
                     merged = target;
                     if (D) D.tries.push(entry);
@@ -160,7 +170,7 @@ export function fraigPass(oldAig, opts, tr) {
                 // counterexample: refine and re-check classes
                 tr.count('satCounterexamples');
                 if (D) {
-                    entry.cex = g.pis.filter(id => res.varMap.has(id)).map(id => [g.nodeName(id), res.model[res.varMap.get(id)] === 1 ? 1 : 0]);
+                    entry.cex = g.pis.filter(id => res.varMap.has(id)).map(id => [mirror.h.get(id), res.model[res.varMap.get(id)] === 1 ? 1 : 0]);
                     D.tries.push(entry);
                 }
                 if (addCex(res.model, res.varMap)) {
@@ -173,25 +183,30 @@ export function fraigPass(oldAig, opts, tr) {
         }
         if (merged >= 0) {
             copy.set(oid, merged);
-            tr.commit({ gain: 1, kind: merged >> 1 === 0 ? 'constant' : 'merged', created: [], deleted: [] });
-            tr.end('merged with equivalent', 1);
-            tr.finish(() => captureWindow(g, [merged >> 1], { depth: 3 }));
+            mirror.settle(g, oid, merged, []);
+            if (D) D.merged = mirror.lit(merged);
+            const ops = mirror.take();
+            tr.commit({ gain: net(ops), kind: merged >> 1 === 0 ? 'constant' : 'proved equal', created: [], deleted: [], ops, newLit: mirror.lit(merged) });
+            tr.end('merged with equivalent', last());
+            tr.finish();
             continue;
         }
         const l = g.and(a, b);
         sims[l >> 1] = s;
         addToClasses(l >> 1);
         copy.set(oid, l);
+        mirror.settle(g, oid, l, [l >> 1]);
+        const ops = mirror.take();
+        if (ops.length) tr.commit({ gain: net(ops), kind: 'rewired', created: [], deleted: [], ops, newLit: mirror.lit(l) });
         tr.end(undecided ? 'kept (SAT undecided)' : 'kept (unique signature)', 0);
-        tr.finish(() => captureWindow(g, [l >> 1], { depth: 3 }));
+        tr.finish();
     }
     for (let i = 0; i < oldAig.pos.length; i++) {
         const l = oldAig.pos[i];
         g.addPo(copy.get(l >> 1) ^ (l & 1), oldAig.poNames[i]);
     }
     g.cleanup();
+    mirror.finish(g);
     tr.count('patterns', RAND_WORDS * 32 + nCex);
-    const origMap = {};
-    for (const [k, v] of copy) origMap[k] = v;
-    return { aig: g, origMap };
+    return { aig: g };
 }

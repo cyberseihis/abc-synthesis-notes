@@ -6,10 +6,11 @@
 
 import { Aig } from '../aig.js';
 import { sopFactor, coverToString } from '../factor.js';
-import { captureWindow } from '../trace.js';
 
 export function strashPass(net, opts, tr) {
     const aig = new Aig();
+    aig.log = [];                 // edits, handed to the commits below
+    const commitOf = new Map();   // signal -> its commit
     aig.modelName = net.model;
     const sig = new Map();   // network signal name -> AIG literal
     for (const nm of net.inputs) sig.set(nm, aig.addPi(nm));
@@ -18,12 +19,13 @@ export function strashPass(net, opts, tr) {
     aig.latchInit = net.latches.map(l => l.init);
 
     // instrumented AND: classify every request
-    let log = null;
+    let log = null, hits = 0;
     const andTraced = (a, b) => {
         const r = aig.lookup(a, b);
         if (r >= 0) {
             const trivial = a === b || a === (b ^ 1) || a <= 1 || b <= 1;
             tr.count(trivial ? 'trivialFolds' : 'hashHits');
+            if (!trivial) hits++;
             if (log) log.push({ a, b, r, verdict: trivial ? 'trivial' : 'hash hit' });
             return r;
         }
@@ -77,6 +79,7 @@ export function strashPass(net, opts, tr) {
         const node = net.nodes.get(nm);
         const D = tr.begin(-1, nm);
         log = D ? [] : null;
+        hits = 0;
         const ins = node.fanins.map(f => sig.get(f));
         const before = aig.nAnds;
         let res, method;
@@ -137,20 +140,31 @@ export function strashPass(net, opts, tr) {
             }), nVars, node.fanins) + (node.outVal ? '' : '  (OFF-set: output complemented)') : (res ? '1' : '0');
             D.requests = log;
             D.result = res;
-            D.before = null;
+        }
+        if (created > 0 || hits > 0) {
+            const c = tr.commits.length;
+            tr.commit({ gain: -created, kind: created ? method : 'already there', label: nm, hits, created: [], deleted: [], ops: aig.log, newLit: res });
+            aig.log = [];
+            commitOf.set(nm, tr.commits[c]);
         }
         if (created > 0) {
-            tr.commit({ gain: -created, kind: method, created: [], deleted: [] });
             tr.end('built', -created, { added: created });
         } else {
             tr.end(log && log.length === 0 ? 'wire' : 'shared', 0);
         }
-        tr.finish(() => captureWindow(aig, [res >> 1], { depth: 4 }));
+        tr.finish();
     }
 
     net.outputs.forEach(o => aig.addPo(sig.get(o.src), o.name));
     net.latches.forEach(lt => aig.addPo(sig.get(lt.next), `${lt.name}_in`));
+    // outputs appear together with the logic that drives them
+    if (!tr.commits.length) { tr.begin(-1, 'outputs'); tr.commit({ gain: 0, kind: 'outputs', created: [], deleted: [], ops: [], newLit: 0 }); tr.end('wire'); tr.finish(); }
+    const last = tr.commits[tr.commits.length - 1];
+    const drivers = [...net.outputs.map(o => o.src), ...net.latches.map(l => l.next)];
+    drivers.forEach((src, i) => (commitOf.get(src) || last).ops.push(['o', i, aig.pos[i], -1]));
+    aig.log = last.ops;
     const dangling = aig.cleanup();
+    aig.log = null;
     tr.count('danglingRemoved', dangling.length);
     return aig;
 }
